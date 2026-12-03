@@ -18,7 +18,7 @@ from discord_openai.cogs.openai.command_options import (
     TTS_MODEL_CHOICES,
     TTS_VOICE_CHOICES,
 )
-from discord_openai.config.pricing import MODEL_PRICING, TTS_PRICING_PER_CHAR
+from discord_openai.config.pricing import IMAGE_TOKEN_PRICING, MODEL_PRICING, TTS_PRICING_PER_CHAR
 from discord_openai.util import (
     DEEP_RESEARCH_MODELS,
     MODEL_SUPPORTED_TTS_VOICES,
@@ -230,12 +230,29 @@ class TestOpenAICog:
         assert any(choice.value == "gpt-6.1-sol" for choice in RESEARCH_MODEL_CHOICES)
         assert any(choice.value == "gpt-6-sol" for choice in RESEARCH_MODEL_CHOICES)
         assert any(choice.value == "gpt-5.4" for choice in CHAT_MODEL_CHOICES)
-        assert any(choice.value == "gpt-image-1.5" for choice in IMAGE_MODEL_CHOICES)
+        assert any(choice.value == "gpt-image-2" for choice in IMAGE_MODEL_CHOICES)
         assert any(choice.value == "marin" for choice in TTS_VOICE_CHOICES)
         assert any(choice.value == "gpt-transcribe" for choice in STT_MODEL_CHOICES)
         assert any(choice.value == "gpt-5.6-sol" for choice in RESEARCH_MODEL_CHOICES)
         assert any(choice.value == "gpt-5.5" for choice in RESEARCH_MODEL_CHOICES)
         assert [choice.value for choice in RESEARCH_MODEL_CHOICES] == DEEP_RESEARCH_MODELS
+
+    def test_shut_down_image_models_are_not_in_the_menu(self):
+        """`gpt-image-1.5` and `gpt-image-1-mini` no longer exist on the API; their
+        pricing rows stay so old requests still cost correctly."""
+        values = [choice.value for choice in IMAGE_MODEL_CHOICES]
+        assert "gpt-image-1.5" not in values
+        assert "gpt-image-1-mini" not in values
+        assert values == [
+            "gpt-image-2.6-sunburst",
+            "gpt-image-2.6-flare",
+            "gpt-image-2.5-sunburst",
+            "gpt-image-2.5-flare",
+            "gpt-image-2",
+        ]
+        assert len(values) == 5
+        assert "gpt-image-1.5" in IMAGE_TOKEN_PRICING
+        assert "gpt-image-1-mini" in IMAGE_TOKEN_PRICING
 
     def test_chat_menu_is_full_and_pro_tiers_left_it_early(self):
         """CHAT_MODEL_CHOICES is at Discord's 25-choice cap. `gpt-5-pro` and `o3-pro` left

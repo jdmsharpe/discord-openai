@@ -28,10 +28,10 @@ class TestPricingLoader:
         is how terra and luna went unnoticed while overbilling 25% and 5x.
         """
         pricing = _reload_pricing()
-        assert pricing.MODEL_PRICING["gpt-5.6-sol"] == (4.00, 20.00)  # promo through 2026-11-30
+        assert pricing.MODEL_PRICING["gpt-5.6-sol"] == (5.00, 30.00)
         assert pricing.MODEL_PRICING["gpt-5.6-terra"] == (2.00, 12.00)
         assert pricing.MODEL_PRICING["gpt-5.6-luna"] == (0.20, 1.20)
-        assert pricing.CACHED_INPUT_PRICING["gpt-5.6-sol"] == 0.40
+        assert pricing.CACHED_INPUT_PRICING["gpt-5.6-sol"] == 0.50
         assert pricing.CACHED_INPUT_PRICING["gpt-5.6-terra"] == 0.20
         assert pricing.CACHED_INPUT_PRICING["gpt-5.6-luna"] == 0.02
 
@@ -116,7 +116,7 @@ class TestPricingLoader:
             "gpt-6.1-terra": 1.25,
             "gpt-6-sol": 2.50,
             "gpt-6-luna": 0.125,
-            "gpt-5.6-sol": 5.00,
+            "gpt-5.6-sol": 6.25,
             "gpt-5.6-terra": 2.50,
             "gpt-5.6-luna": 0.25,
         }
@@ -162,10 +162,10 @@ class TestPricingLoader:
         }
         assert pricing.LONG_CONTEXT_PRICING["gpt-5.6-sol"] == {
             "threshold_tokens": 272001,
-            "input_per_million": 8.00,
-            "output_per_million": 30.00,
-            "cached_input_per_million": 0.80,
-            "cache_write_per_million": 10.00,
+            "input_per_million": 10.00,
+            "output_per_million": 45.00,
+            "cached_input_per_million": 1.00,
+            "cache_write_per_million": 12.50,
         }
         assert pricing.LONG_CONTEXT_PRICING["gpt-5.5"] == {
             "threshold_tokens": 272001,
@@ -341,7 +341,7 @@ class TestFastTiers:
             "gpt-6.1-terra": (2.00, 10.00, 0.10, 2.50),
             "gpt-6-sol": (4.00, 20.00, 0.40, 5.00),
             "gpt-6-luna": (0.20, 1.00, 0.02, 0.25),
-            "gpt-5.6-sol": (8.00, 40.00, 0.80, 10.00),
+            "gpt-5.6-sol": (10.00, 60.00, 1.00, 12.50),
             "gpt-5.6-terra": (4.00, 24.00, 0.40, 5.00),
             "gpt-5.6-luna": (0.40, 2.40, 0.04, 0.50),
             "gpt-5.5": (12.50, 75.00, 1.25, None),
@@ -379,7 +379,7 @@ class TestFastTiers:
             "gpt-6.1-terra": (4.00, 15.00, 0.20, 5.00),
             "gpt-6-sol": (8.00, 30.00, 0.80, 10.00),
             "gpt-6-luna": (0.40, 1.50, 0.04, 0.50),
-            "gpt-5.6-sol": (16.00, 60.00, 1.60, 20.00),
+            "gpt-5.6-sol": (20.00, 90.00, 2.00, 25.00),
             "gpt-5.6-terra": (8.00, 36.00, 0.80, 10.00),
             "gpt-5.6-luna": (0.80, 3.60, 0.08, 1.00),
         }

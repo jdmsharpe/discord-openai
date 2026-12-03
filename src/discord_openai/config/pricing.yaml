@@ -3,7 +3,7 @@
 #
 # Canonical source: https://developers.openai.com/api/docs/pricing
 # Cross-referenced against: https://github.com/pydantic/genai-prices/blob/main/prices/providers/openai.yml
-# Last-verified: 2026-11-19
+# Last-verified: 2026-12-02
 #
 # All chat-model prices are USD per million tokens. Cached input tokens are
 # billed at cached_input_per_million when present, else at 50% of input.
@@ -154,19 +154,19 @@ models:
       cached_input_per_million: 0.02
       cache_write_per_million: 0.25
       long_context: { threshold_tokens: 272001, input_per_million: 0.40, output_per_million: 1.50, cached_input_per_million: 0.04, cache_write_per_million: 0.50 }
-  # gpt-5.6-sol: promotional rate, running until 2026-11-30 per OpenAI - re-verify after that date
+  # gpt-5.6-sol: standard rate (the promotional rate ended 2026-11-30)
   gpt-5.6-sol:
-    input_per_million: 4.00
-    output_per_million: 20.00
-    cached_input_per_million: 0.40
-    cache_write_per_million: 5.00
-    long_context: { threshold_tokens: 272001, input_per_million: 8.00, output_per_million: 30.00, cached_input_per_million: 0.80, cache_write_per_million: 10.00 }
+    input_per_million: 5.00
+    output_per_million: 30.00
+    cached_input_per_million: 0.50
+    cache_write_per_million: 6.25
+    long_context: { threshold_tokens: 272001, input_per_million: 10.00, output_per_million: 45.00, cached_input_per_million: 1.00, cache_write_per_million: 12.50 }
     fast:
-      input_per_million: 8.00
-      output_per_million: 40.00
-      cached_input_per_million: 0.80
-      cache_write_per_million: 10.00
-      long_context: { threshold_tokens: 272001, input_per_million: 16.00, output_per_million: 60.00, cached_input_per_million: 1.60, cache_write_per_million: 20.00 }
+      input_per_million: 10.00
+      output_per_million: 60.00
+      cached_input_per_million: 1.00
+      cache_write_per_million: 12.50
+      long_context: { threshold_tokens: 272001, input_per_million: 20.00, output_per_million: 90.00, cached_input_per_million: 2.00, cache_write_per_million: 25.00 }
   gpt-5.6-terra:
     input_per_million: 2.00
     output_per_million: 12.00

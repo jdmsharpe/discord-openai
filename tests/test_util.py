@@ -413,14 +413,14 @@ class TestImageGenerationParameters:
     def test_to_dict(self):
         params = ImageGenerationParameters(
             prompt="A house in the woods",
-            model="gpt-image-1.5",
+            model="gpt-image-2.6-flare",
             n=1,
             quality="high",
             size="1024x1024",
         )
         result = params.to_dict()
         assert result["prompt"] == "A house in the woods"
-        assert result["model"] == "gpt-image-1.5"
+        assert result["model"] == "gpt-image-2.6-flare"
         assert result["n"] == 1
         assert result["quality"] == "high"
         assert result["size"] == "1024x1024"
@@ -436,7 +436,7 @@ class TestImageGenerationParameters:
     def test_quality_auto(self):
         params = ImageGenerationParameters(
             prompt="Test prompt",
-            model="gpt-image-1.5",
+            model="gpt-image-2.6-flare",
             quality="auto",
         )
         result = params.to_dict()
@@ -445,7 +445,7 @@ class TestImageGenerationParameters:
     def test_size_auto(self):
         params = ImageGenerationParameters(
             prompt="Test prompt",
-            model="gpt-image-1.5",
+            model="gpt-image-2.6-flare",
             size="auto",
         )
         result = params.to_dict()
@@ -734,20 +734,20 @@ class TestModelPricing:
         the tier itself is covered by the test_long_context_tier_* cases.
         """
         cost = calculate_cost("gpt-5.6-sol", 200_000, 0, cached_tokens=200_000)
-        assert cost == pytest.approx(0.08)  # 200k @ $0.40/M
+        assert cost == pytest.approx(0.10)  # 200k @ $0.50/M
 
     def test_calculate_cost_cache_write_surcharge(self):
         """GPT-5.6 bills cache-write tokens at cache_write_per_million (1.25x input)."""
         cost = calculate_cost("gpt-5.6-sol", 200_000, 0, cache_write_tokens=200_000)
-        assert cost == pytest.approx(1.00)  # 200k @ $5.00/M
+        assert cost == pytest.approx(1.25)  # 200k @ $6.25/M
 
     def test_calculate_cost_cache_write_splits_ordinary_input(self):
         """ordinary input = input - cached - cache_write, each slice at its own rate."""
         cost = calculate_cost(
             "gpt-5.6-sol", 250_000, 0, cached_tokens=100_000, cache_write_tokens=25_000
         )
-        # 125k ordinary @ 4.00 + 100k cached @ 0.40 + 25k written @ 5.00
-        assert cost == pytest.approx(0.50 + 0.04 + 0.125)
+        # 125k ordinary @ 5.00 + 100k cached @ 0.50 + 25k written @ 6.25
+        assert cost == pytest.approx(0.625 + 0.05 + 0.15625)
 
     def test_calculate_cost_cache_write_no_surcharge_without_declared_rate(self):
         """Rows without cache_write_per_million bill cache-write tokens as ordinary input."""
@@ -757,7 +757,7 @@ class TestModelPricing:
 
     def test_calculate_cost_ordinary_input_never_negative(self):
         cost = calculate_cost("gpt-5.6-sol", 100, 0, cached_tokens=100, cache_write_tokens=100)
-        assert cost == pytest.approx((100 / 1_000_000) * 0.40 + (100 / 1_000_000) * 5.00)
+        assert cost == pytest.approx((100 / 1_000_000) * 0.50 + (100 / 1_000_000) * 6.25)
 
     def test_gpt_5_6_cache_write_rates_are_125_percent_of_input(self):
         """Every gpt-6 / gpt-5.6 row declares cache_write_per_million == 1.25x its input rate.
@@ -777,21 +777,21 @@ class TestModelPricing:
             )
 
     def test_long_context_tier_not_applied_below_threshold(self):
-        """272,000 prompt tokens is still the short tier (gpt-5.6-sol bills $4/M)."""
-        assert calculate_cost("gpt-5.6-sol", 272_000, 0) == pytest.approx(272_000 / 1e6 * 4.00)
+        """272,000 prompt tokens is still the short tier (gpt-5.6-sol bills $5/M)."""
+        assert calculate_cost("gpt-5.6-sol", 272_000, 0) == pytest.approx(272_000 / 1e6 * 5.00)
 
     def test_long_context_tier_bills_every_bucket_at_the_tier_rate(self):
-        """At 272,001 prompt tokens the WHOLE request moves to the tier — input $8,
-        cached $0.80, cache writes $10, output $30 on gpt-5.6-sol — not just the overflow."""
+        """At 272,001 prompt tokens the WHOLE request moves to the tier — input $10,
+        cached $1.00, cache writes $12.50, output $45 on gpt-5.6-sol — not just the overflow."""
         cost = calculate_cost(
             "gpt-5.6-sol", 272_001, 1_000, cached_tokens=100_000, cache_write_tokens=50_000
         )
         ordinary = 272_001 - 100_000 - 50_000
         expected = (
-            ordinary / 1e6 * 8.00
-            + 100_000 / 1e6 * 0.80
-            + 50_000 / 1e6 * 10.00
-            + 1_000 / 1e6 * 30.00
+            ordinary / 1e6 * 10.00
+            + 100_000 / 1e6 * 1.00
+            + 50_000 / 1e6 * 12.50
+            + 1_000 / 1e6 * 45.00
         )
         assert cost == pytest.approx(expected)
         # One token shorter and every bucket bills the base tier.
@@ -799,10 +799,10 @@ class TestModelPricing:
             "gpt-5.6-sol", 272_000, 1_000, cached_tokens=100_000, cache_write_tokens=50_000
         )
         assert short == pytest.approx(
-            (272_000 - 150_000) / 1e6 * 4.00
-            + 100_000 / 1e6 * 0.40
-            + 50_000 / 1e6 * 5.00
-            + 1_000 / 1e6 * 20.00
+            (272_000 - 150_000) / 1e6 * 5.00
+            + 100_000 / 1e6 * 0.50
+            + 50_000 / 1e6 * 6.25
+            + 1_000 / 1e6 * 30.00
         )
 
     def test_long_context_tier_without_cached_rate_falls_back_to_half_tier_input(self):
@@ -815,11 +815,11 @@ class TestModelPricing:
         assert calculate_cost("gpt-5.2", 1_000_000, 0) == pytest.approx(1.75)
 
     def test_fast_tier_bills_every_bucket_at_the_fast_rate(self):
-        """Sol under Fast mode: $8 in / $0.80 cached / $10 cache-write / $40 out per 1M
+        """Sol under Fast mode: $10 in / $1.00 cached / $12.50 cache-write / $60 out per 1M
         (a prompt below the 272K long-context threshold, so standard is the base rate)."""
         cost = calculate_cost("gpt-5.6-sol", 200_000, 10_000, 50_000, 20_000, service_tier="fast")
-        # 130k ordinary input @8 + 50k cached @0.8 + 20k cache-write @10 + 10k out @40
-        assert cost == pytest.approx(1.04 + 0.04 + 0.2 + 0.4)
+        # 130k ordinary input @10 + 50k cached @1 + 20k cache-write @12.5 + 10k out @60
+        assert cost == pytest.approx(1.30 + 0.05 + 0.25 + 0.60)
         standard = calculate_cost("gpt-5.6-sol", 200_000, 10_000, 50_000, 20_000)
         assert cost == pytest.approx(2 * standard)
 
@@ -844,9 +844,9 @@ class TestModelPricing:
         trio and GPT-6 Astra, so a fast long prompt bills that tier, not the flat fast rate
         and not the standard long-context tier."""
         cost = calculate_cost("gpt-5.6-sol", 300_000, 1_000, service_tier="priority")
-        assert cost == pytest.approx(300_000 / 1_000_000 * 16.00 + 1_000 / 1_000_000 * 60.00)
+        assert cost == pytest.approx(300_000 / 1_000_000 * 20.00 + 1_000 / 1_000_000 * 90.00)
         assert calculate_cost("gpt-5.6-sol", 272_000, 0, service_tier="fast") == pytest.approx(
-            272_000 / 1_000_000 * 8.00
+            272_000 / 1_000_000 * 10.00
         )
 
     def test_fast_tier_stays_flat_without_a_fast_long_context_tier(self):
@@ -1922,7 +1922,7 @@ class TestImageQualityGate:
     def test_extended_qualities_pass_on_gpt_image_2_5_and_2_6(self, model, quality):
         assert image_quality_error(model, quality) is None
 
-    @pytest.mark.parametrize("model", ["gpt-image-2", "gpt-image-1.5", "gpt-image-1-mini"])
+    @pytest.mark.parametrize("model", ["gpt-image-2"])
     def test_extended_qualities_are_refused_elsewhere(self, model):
         error = image_quality_error(model, "xhigh")
         assert error is not None
@@ -1933,4 +1933,4 @@ class TestImageQualityGate:
 
     @pytest.mark.parametrize("quality", [None, "auto", "low", "medium", "high"])
     def test_standard_qualities_pass_everywhere(self, quality):
-        assert image_quality_error("gpt-image-1.5", quality) is None
+        assert image_quality_error("gpt-image-2", quality) is None

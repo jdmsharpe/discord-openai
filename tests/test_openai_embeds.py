@@ -198,10 +198,10 @@ class TestAppendPricingEmbed:
         """The Responses API counts reasoning inside output_tokens; the line does not subtract it."""
         embeds = []
         append_pricing_embed(
-            embeds, "gpt-5.6-sol", 2_000, 900, 0.12, cached_tokens=1_500, reasoning_tokens=700
+            embeds, "gpt-5.6-sol", 2_000, 900, 0.12, cached_tokens=1_000, reasoning_tokens=700
         )
         assert embeds[0].description == (
-            "$0.0206 · 2k in (1.5k cached) / 900 out (700 thinking) · $0.12 today"
+            "$0.0325 · 2k in (1k cached) / 900 out (700 thinking) · $0.12 today"
         )
 
     def test_cache_writes_are_billed_but_not_listed(self):
@@ -210,8 +210,8 @@ class TestAppendPricingEmbed:
             embeds, "gpt-5.6-sol", 1_000, 500, 0.05, cached_tokens=100, cache_write_tokens=900
         )
         expected = calculate_cost("gpt-5.6-sol", 1_000, 500, 100, 900)
-        assert f"${expected:.4f}" == "$0.0145"
-        assert embeds[0].description == "$0.0145 · 1k in (100 cached) / 500 out · $0.05 today"
+        assert f"${expected:.4f}" == "$0.0207"
+        assert embeds[0].description == "$0.0207 · 1k in (100 cached) / 500 out · $0.05 today"
 
     def test_tools_show_as_counts_inside_the_cost(self):
         embeds = []

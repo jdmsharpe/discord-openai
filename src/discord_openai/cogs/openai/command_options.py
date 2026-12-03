@@ -68,8 +68,6 @@ IMAGE_MODEL_CHOICES = [
     OptionChoice(name="GPT Image 2.5 Sunburst", value="gpt-image-2.5-sunburst"),
     OptionChoice(name="GPT Image 2.5 Flare", value="gpt-image-2.5-flare"),
     OptionChoice(name="GPT Image 2", value="gpt-image-2"),
-    OptionChoice(name="GPT Image 1.5", value="gpt-image-1.5"),
-    OptionChoice(name="GPT Image 1 Mini", value="gpt-image-1-mini"),
 ]
 
 IMAGE_QUALITY_CHOICES = [
