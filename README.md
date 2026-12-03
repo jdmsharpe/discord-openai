@@ -53,7 +53,7 @@ Start a conversation with an OpenAI model.
 
 Generate an image from a prompt, or edit an attached image.
 
-- **`model`:** `gpt-image-2.6-sunburst` (default), `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`, `gpt-image-2`, `gpt-image-1.5`, `gpt-image-1-mini`.
+- **`model`:** `gpt-image-2.6-sunburst` (default), `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`, `gpt-image-2`.
 - **`quality`:** `auto` (default), `low`, `medium` or `high`; `xhigh` and `max` on GPT Image 2.5 and 2.6 only.
 - **`size`:** `auto` (default), `1024x1024`, `1024x1536` (portrait) or `1536x1024` (landscape).
 - **`background`:** `auto` (default), `opaque` or `transparent` (alpha PNG).
