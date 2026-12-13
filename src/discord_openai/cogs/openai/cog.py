@@ -257,14 +257,14 @@ class OpenAICog(commands.Cog):
     )
     @option(
         "model",
-        description="Choose from the following GPT models. (default: GPT-6.2 Astra)",
+        description="Choose from the following GPT models. (default: GPT-6.3 Astra)",
         required=False,
         type=str,
         choices=CHAT_MODEL_CHOICES,
     )
     @option(
         "attachment",
-        description="Attach an image, PDF, document, spreadsheet, or code file. (default: not set)",
+        description="An image, PDF, document, spreadsheet or code file; audio on GPT-6.3 Astra. (default: not set)",
         required=False,
         type=Attachment,
     )
@@ -289,7 +289,7 @@ class OpenAICog(commands.Cog):
     )
     @option(
         "reasoning_mode",
-        description="(Advanced) Pro mode: GPT-6, GPT-6.1 Sol, GPT-6.2, GPT-5.6 only; costs far more. (default: not set)",
+        description="(Advanced) Pro mode: GPT-6 Astra/Sol/Luna, 6.1, 6.2 and 5.6 only; costs more. (default: not set)",
         required=False,
         type=str,
         choices=REASONING_MODE_CHOICES,
@@ -343,7 +343,7 @@ class OpenAICog(commands.Cog):
         ctx: ApplicationContext,
         prompt: str,
         persona: str = "You are a helpful assistant.",
-        model: str = "gpt-6.2-astra",
+        model: str = "gpt-6.3-astra",
         attachment: Attachment | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
@@ -497,7 +497,7 @@ class OpenAICog(commands.Cog):
     )
     @option(
         "model",
-        description="Model to use for speech-to-text conversion. (default: GPT Transcribe)",
+        description="Transcription model; translation always uses GPT-6.3 Astra. (default: GPT Transcribe)",
         required=False,
         type=str,
         choices=STT_MODEL_CHOICES,
@@ -534,7 +534,7 @@ class OpenAICog(commands.Cog):
     )
     @option(
         "model",
-        description="Choose the deep research model. (default: GPT-6.2 Astra)",
+        description="Choose the deep research model. (default: GPT-6.3 Astra)",
         required=False,
         type=str,
         choices=RESEARCH_MODEL_CHOICES,
@@ -555,7 +555,7 @@ class OpenAICog(commands.Cog):
         self,
         ctx: ApplicationContext,
         prompt: str,
-        model: str = "gpt-6.2-astra",
+        model: str = "gpt-6.3-astra",
         file_search: bool = False,
         code_interpreter: bool = False,
     ):

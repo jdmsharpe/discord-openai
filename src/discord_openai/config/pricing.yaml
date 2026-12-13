@@ -3,14 +3,14 @@
 #
 # Canonical source: https://developers.openai.com/api/docs/pricing
 # Cross-referenced against: https://github.com/pydantic/genai-prices/blob/main/prices/providers/openai.yml
-# Last-verified: 2026-12-02
+# Last-verified: 2026-12-12
 #
 # All chat-model prices are USD per million tokens. Cached input tokens are
 # billed at cached_input_per_million when present, else at 50% of input.
 #
 # THE 50% FALLBACK IS A LAST RESORT, NOT A RULE. OpenAI's published cached
 # discount varies by generation — 90% off for the gpt-5 and gpt-6 families
-# (95% off for gpt-6.1-sol, gpt-6.1-terra and the gpt-6.2 models), 75% off for
+# (95% off for gpt-6.1-sol, gpt-6.1-terra, the gpt-6.2 models and gpt-6.3-astra), 75% off for
 # gpt-4.1/o3/o4-mini, 50% off for the gpt-4o/o1/o3-mini generation — so any
 # single fallback is wrong for most of the catalog. Every model with a
 # published cached rate MUST declare it here; relying on the fallback has
@@ -24,7 +24,7 @@
 # cache_write_per_million: GPT-5.6+ bills the tokens WRITTEN to the prompt cache
 # (usage.input_tokens_details.cache_write_tokens) at 1.25x the uncached input
 # rate — the pricing table's "Cache writes" column. Every other row prints "-"
-# there (no surcharge), so only the gpt-6, gpt-6.1, gpt-6.2 and gpt-5.6 rows declare it;
+# there (no surcharge), so only the gpt-6, gpt-6.1, gpt-6.2, gpt-6.3 and gpt-5.6 rows declare it;
 # a model without the field bills cache-write tokens as ordinary input.
 # `test_gpt_5_6_cache_write_rates_are_125_percent_of_input` pins the ratio.
 #
@@ -43,7 +43,7 @@
 # into per request with service_tier "fast" (or "priority"; the response reports
 # "fast" on the GPT-6 models and "priority" on GPT-5.6 and earlier) and bills
 # every bucket at the rates on the pricing page's "Fast mode" tab — 2x standard
-# for GPT-6, GPT-6.1, GPT-6.2 and GPT-5.6, other multiples elsewhere.
+# for GPT-6, GPT-6.1, GPT-6.2, GPT-6.3 and GPT-5.6, other multiples elsewhere.
 # The tab publishes one rate per model (the GPT-5.5 / 5.4 rows are labelled
 # "<272K context length" ; the GPT-5.6 trio and the GPT-6 models also publish
 # fast long-context rates, nested under `fast.long_context`), so a fast
@@ -53,15 +53,30 @@
 # response reporting "ultrafast" is billed at the standard rates. OpenAI publishes it
 # at 6x standard for gpt-6-astra and gpt-6.1-sol, and at 3x standard through
 # 2027-02-28 and 6x from 2027-03-01 for gpt-6.2-astra and gpt-6.2-sol; gpt-6-sol
-# rejects it.
+# and gpt-6.3-astra reject it.
 # `test_fast_tiers_are_pinned` pins the published rates.
 #
 # Override this file at runtime by setting OPENAI_PRICING_PATH to an alternate
 # YAML path — useful for pushing new pricing without a code release.
 
 models:
-  # gpt-6.2-astra: flagship. Long context (>272K input) 2x input and cache rates, 1.5x
-  # output; fast mode 2x the applicable rates. Cached input is 5% of the uncached input
+  # gpt-6.3-astra: flagship, same rates as gpt-6.2-astra. Long context (>272K input) 2x
+  # input and cache rates, 1.5x output; fast mode 2x the applicable rates. Cached input is
+  # 5% of the uncached input rate.
+  gpt-6.3-astra:
+    input_per_million: 8.00
+    output_per_million: 40.00
+    cached_input_per_million: 0.40
+    cache_write_per_million: 10.00
+    long_context: { threshold_tokens: 272001, input_per_million: 16.00, output_per_million: 60.00, cached_input_per_million: 0.80, cache_write_per_million: 20.00 }
+    fast:
+      input_per_million: 16.00
+      output_per_million: 80.00
+      cached_input_per_million: 0.80
+      cache_write_per_million: 20.00
+      long_context: { threshold_tokens: 272001, input_per_million: 32.00, output_per_million: 120.00, cached_input_per_million: 1.60, cache_write_per_million: 40.00 }
+  # gpt-6.2-astra: previous flagship. Long context (>272K input) 2x input and cache rates,
+  # 1.5x output; fast mode 2x the applicable rates. Cached input is 5% of the uncached input
   # rate (model page), not 10%.
   gpt-6.2-astra:
     input_per_million: 8.00

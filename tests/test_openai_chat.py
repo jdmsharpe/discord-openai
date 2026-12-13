@@ -1,18 +1,21 @@
+import base64
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from discord import Embed
 
+from discord_openai import OpenAICog
 from discord_openai.cogs.openai.chat import (
     handle_mcp_approval_action,
     handle_new_message_in_conversation,
     handle_on_message,
+    regenerate_conversation_response,
     run_chat_command,
 )
 from discord_openai.cogs.openai.tooling import resolve_selected_tools
 from discord_openai.config.mcp import OpenAIMcpPreset
-from discord_openai.util import ResponseParameters
+from discord_openai.util import PRO_MODE_MODELS, ResponseParameters, build_input_content
 
 
 def _make_usage(
@@ -153,11 +156,11 @@ class TestRunChatCommand:
             ctx,
             prompt="hi",
             persona="You are helpful.",
-            model="gpt-5.6-sol",
+            model="gpt-6.3-astra",
             attachment=None,
             temperature=None,
             top_p=None,
-            reasoning_effort="minimal",
+            reasoning_effort="none",
             verbosity=None,
             web_search=False,
             code_interpreter=False,
@@ -172,8 +175,8 @@ class TestRunChatCommand:
         kwargs = ctx.send_followup.await_args.kwargs
         embeds = kwargs.get("embeds") or [kwargs["embed"]]
         assert embeds[0].title == "Error"
-        assert "`minimal`" in embeds[0].description
-        assert "`gpt-5.6-sol`" in embeds[0].description
+        assert "`none`" in embeds[0].description
+        assert "`gpt-6.3-astra`" in embeds[0].description
 
     @pytest.mark.asyncio
     async def test_chat_command_rejects_pro_mode_on_unsupported_model_before_request(self):
@@ -224,6 +227,57 @@ class TestRunChatCommand:
         assert "`gpt-5.6-sol`" in embeds[0].description
 
     @pytest.mark.asyncio
+    async def test_chat_command_rejects_pro_mode_on_default_model_and_names_pro_models(self):
+        """GPT-6.3 Astra, the chat default, returns 400 on `reasoning.mode`; a user who picks
+        pro mode without a model is told which models accept it."""
+        create = AsyncMock()
+        cog = SimpleNamespace(
+            conversation_histories={},
+            logger=MagicMock(),
+            openai_client=SimpleNamespace(responses=SimpleNamespace(create=create)),
+            resolve_selected_tools=MagicMock(return_value=([], None)),
+            _prune_runtime_state=AsyncMock(),
+            _cleanup_conversation=AsyncMock(),
+        )
+        ctx = SimpleNamespace(
+            author=SimpleNamespace(id=123),
+            channel_id=456,
+            interaction=SimpleNamespace(id=789),
+            defer=AsyncMock(),
+            send_followup=AsyncMock(),
+        )
+        default_model = OpenAICog.chat.callback.__defaults__[1]
+        assert default_model == "gpt-6.3-astra"
+
+        await run_chat_command(
+            cog,
+            ctx,
+            prompt="hi",
+            persona="You are helpful.",
+            model=default_model,
+            attachment=None,
+            temperature=None,
+            top_p=None,
+            reasoning_effort=None,
+            verbosity=None,
+            web_search=False,
+            code_interpreter=False,
+            file_search=False,
+            shell=False,
+            mcp=None,
+            reasoning_mode="pro",
+        )
+
+        create.assert_not_awaited()
+        assert 789 not in cog.conversation_histories
+        kwargs = ctx.send_followup.await_args.kwargs
+        embeds = kwargs.get("embeds") or [kwargs["embed"]]
+        assert embeds[0].title == "Error"
+        assert "`gpt-6.3-astra`" in embeds[0].description
+        for model in PRO_MODE_MODELS:
+            assert f"`{model}`" in embeds[0].description
+
+    @pytest.mark.asyncio
     async def test_chat_command_rejects_connector_preset_on_default_model_before_request(self):
         """The GPT-6 models 400 on an `mcp` tool carrying `connector_id`."""
         create = AsyncMock()
@@ -257,7 +311,7 @@ class TestRunChatCommand:
                 ctx,
                 prompt="hi",
                 persona="You are helpful.",
-                model="gpt-6.2-astra",
+                model="gpt-6.3-astra",
                 attachment=None,
                 temperature=None,
                 top_p=None,
@@ -277,7 +331,7 @@ class TestRunChatCommand:
         embeds = kwargs.get("embeds") or [kwargs["embed"]]
         assert embeds[0].title == "Error"
         assert "`dropbox`" in embeds[0].description
-        assert "`gpt-6.2-astra`" in embeds[0].description
+        assert "`gpt-6.3-astra`" in embeds[0].description
         assert "`remote_mcp`" in embeds[0].description
 
     @pytest.mark.asyncio
@@ -324,6 +378,10 @@ class TestRunChatCommand:
         embeds = kwargs.get("embeds") or [kwargs["embed"]]
         assert embeds[0].title == "Error"
         assert "Fast mode is not offered for `gpt-5.5-pro`" in embeds[0].description
+        assert "`gpt-6.3-astra`" in embeds[0].description
+        # Pricing rows kept for shut-down ids are not offered as fast-mode models.
+        assert "`gpt-5`" not in embeds[0].description
+        assert "`o3`" not in embeds[0].description
 
     @pytest.mark.asyncio
     async def test_chat_command_sends_fast_service_tier_and_renders_it(self):
@@ -483,6 +541,64 @@ class TestRunChatCommand:
         assert "**Reasoning Mode:** pro" in intro_description
         assert "**Temperature:**" not in intro_description
         assert cog.conversation_histories[789].reasoning["mode"] == "pro"
+
+    @pytest.mark.asyncio
+    async def test_chat_command_sends_the_gpt_6_3_astra_request_shape(self):
+        """The request body for GPT-6.3 Astra: no sampling parameters, the chosen effort in
+        `reasoning` without a mode, `service_tier: fast`, `text.verbosity` and the 24h
+        prompt-cache retention."""
+        response = _make_response(response_id="resp_63", output=[], output_text="Done")
+        response.service_tier = "fast"
+        create = AsyncMock(return_value=response)
+        cog = SimpleNamespace(
+            conversation_histories={},
+            views={},
+            last_view_messages={},
+            daily_costs={},
+            logger=MagicMock(),
+            openai_client=SimpleNamespace(responses=SimpleNamespace(create=create)),
+            resolve_selected_tools=MagicMock(return_value=([], None)),
+            _prune_runtime_state=AsyncMock(),
+            _cleanup_conversation=AsyncMock(),
+            _create_mcp_approval_view=MagicMock(),
+            _create_button_view=MagicMock(return_value=MagicMock()),
+            _track_and_append_cost=MagicMock(),
+        )
+        ctx = SimpleNamespace(
+            author=SimpleNamespace(id=123),
+            channel_id=456,
+            interaction=SimpleNamespace(id=789),
+            defer=AsyncMock(),
+            send_followup=AsyncMock(return_value=MagicMock()),
+        )
+
+        await run_chat_command(
+            cog,
+            ctx,
+            prompt="Plan this",
+            persona="You are helpful.",
+            model="gpt-6.3-astra",
+            attachment=None,
+            temperature=0.7,
+            top_p=0.9,
+            reasoning_effort="max",
+            verbosity="low",
+            web_search=False,
+            code_interpreter=False,
+            file_search=False,
+            shell=False,
+            mcp=None,
+            service_tier="fast",
+        )
+
+        payload = create.await_args.kwargs
+        assert payload["model"] == "gpt-6.3-astra"
+        assert "temperature" not in payload
+        assert "top_p" not in payload
+        assert payload["reasoning"] == {"effort": "max", "summary": "auto"}
+        assert payload["service_tier"] == "fast"
+        assert payload["text"] == {"verbosity": "low"}
+        assert payload["prompt_cache_retention"] == "24h"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol"])
@@ -947,3 +1063,267 @@ async def test_followup_with_nothing_to_send_is_ignored_and_keeps_the_conversati
     message.reply.assert_not_awaited()
     cog._cleanup_conversation.assert_not_awaited()
     assert cog.conversation_histories == {789: conversation}
+
+
+# --- Audio attachments (input_audio on AUDIO_INPUT_MODELS) ---
+
+_AUDIO_URL = "https://cdn.example/voice-message.ogg"
+
+
+def _audio_attachment(*, size: int = 4096, content_type: str = "audio/ogg"):
+    return SimpleNamespace(
+        url=_AUDIO_URL, filename="voice-message.ogg", size=size, content_type=content_type
+    )
+
+
+def _audio_block(data: bytes) -> dict:
+    return {
+        "type": "input_audio",
+        "audio_url": "data:audio/ogg;base64," + base64.b64encode(data).decode(),
+    }
+
+
+def _chat_cog(create):
+    return SimpleNamespace(
+        conversation_histories={},
+        views={},
+        last_view_messages={},
+        daily_costs={},
+        logger=MagicMock(),
+        openai_client=SimpleNamespace(responses=SimpleNamespace(create=create)),
+        resolve_selected_tools=MagicMock(return_value=([], None)),
+        _prune_runtime_state=AsyncMock(),
+        _cleanup_conversation=AsyncMock(),
+        _strip_previous_view=AsyncMock(),
+        _create_mcp_approval_view=MagicMock(),
+        _create_button_view=MagicMock(return_value=MagicMock()),
+        _track_and_append_cost=MagicMock(),
+    )
+
+
+def _chat_ctx():
+    return SimpleNamespace(
+        author=SimpleNamespace(id=123),
+        channel_id=456,
+        interaction=SimpleNamespace(id=789),
+        defer=AsyncMock(),
+        send_followup=AsyncMock(return_value=MagicMock()),
+    )
+
+
+async def _run_chat_with_attachment(cog, ctx, *, model: str, attachment):
+    await run_chat_command(
+        cog,
+        ctx,
+        prompt="What is said?",
+        persona="You are helpful.",
+        model=model,
+        attachment=attachment,
+        temperature=None,
+        top_p=None,
+        reasoning_effort=None,
+        verbosity=None,
+        web_search=False,
+        code_interpreter=False,
+        file_search=False,
+        shell=False,
+    )
+
+
+class TestAudioAttachments:
+    @pytest.mark.asyncio
+    async def test_chat_command_sends_audio_as_inline_input_audio(self):
+        create = AsyncMock(return_value=_make_response(response_id="r1", output=[]))
+        cog, ctx = _chat_cog(create), _chat_ctx()
+        fetch = AsyncMock(return_value=b"ogg bytes")
+
+        with patch("discord_openai.util.fetch_attachment_bytes", fetch):
+            await _run_chat_with_attachment(
+                cog, ctx, model="gpt-6.3-astra", attachment=_audio_attachment()
+            )
+
+        fetch.assert_awaited_once_with(_AUDIO_URL)
+        assert create.await_args.kwargs["input"] == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "What is said?"},
+                    _audio_block(b"ogg bytes"),
+                ],
+            }
+        ]
+        # The stored conversation keeps the attachment URL, not the audio.
+        conversation = cog.conversation_histories[789]
+        assert conversation.input == []
+        assert "base64" not in repr(conversation.last_user_input)
+        assert _AUDIO_URL in repr(conversation.last_user_input)
+
+    @pytest.mark.parametrize(
+        ("content_type", "url", "block"),
+        [
+            (
+                "image/png",
+                "https://cdn.example/a.png",
+                {"type": "input_image", "image_url": "https://cdn.example/a.png"},
+            ),
+            (
+                "application/pdf",
+                "https://cdn.example/a.pdf",
+                {"type": "input_file", "file_url": "https://cdn.example/a.pdf"},
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_image_and_document_blocks_are_unchanged(self, content_type, url, block):
+        create = AsyncMock(return_value=_make_response(response_id="r1", output=[]))
+        cog, ctx = _chat_cog(create), _chat_ctx()
+        attachment = SimpleNamespace(url=url, filename="a", size=10, content_type=content_type)
+        fetch = AsyncMock()
+
+        with patch("discord_openai.util.fetch_attachment_bytes", fetch):
+            await _run_chat_with_attachment(cog, ctx, model="gpt-6.3-astra", attachment=attachment)
+
+        fetch.assert_not_awaited()
+        assert create.await_args.kwargs["input"] == [
+            {"role": "user", "content": [{"type": "input_text", "text": "What is said?"}, block]}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_chat_command_refuses_audio_on_a_model_without_audio_input(self):
+        create = AsyncMock()
+        cog, ctx = _chat_cog(create), _chat_ctx()
+        fetch = AsyncMock()
+
+        with patch("discord_openai.util.fetch_attachment_bytes", fetch):
+            await _run_chat_with_attachment(
+                cog, ctx, model="gpt-6.2-astra", attachment=_audio_attachment()
+            )
+
+        create.assert_not_awaited()
+        fetch.assert_not_awaited()
+        assert cog.conversation_histories == {}
+        embed = ctx.send_followup.await_args.kwargs["embed"]
+        assert embed.title == "Error"
+        assert "`gpt-6.2-astra`" in embed.description
+        assert "GPT-6.3 Astra" in embed.description
+
+    @pytest.mark.asyncio
+    async def test_chat_command_refuses_oversize_audio_before_download(self):
+        create = AsyncMock()
+        cog, ctx = _chat_cog(create), _chat_ctx()
+        fetch = AsyncMock()
+
+        with patch("discord_openai.util.fetch_attachment_bytes", fetch):
+            await _run_chat_with_attachment(
+                cog,
+                ctx,
+                model="gpt-6.3-astra",
+                attachment=_audio_attachment(size=40 * 1024 * 1024),
+            )
+
+        create.assert_not_awaited()
+        fetch.assert_not_awaited()
+        assert cog.conversation_histories == {}
+        assert "`voice-message.ogg`" in ctx.send_followup.await_args.kwargs["embed"].description
+
+    @pytest.mark.asyncio
+    async def test_chat_command_failed_audio_download_replies_with_an_error(self):
+        create = AsyncMock()
+        cog, ctx = _chat_cog(create), _chat_ctx()
+        fetch = AsyncMock(side_effect=Exception("Failed to download the attachment (status 404)."))
+
+        with patch("discord_openai.util.fetch_attachment_bytes", fetch):
+            await _run_chat_with_attachment(
+                cog, ctx, model="gpt-6.3-astra", attachment=_audio_attachment()
+            )
+
+        create.assert_not_awaited()
+        assert cog.conversation_histories == {}
+        cog._cleanup_conversation.assert_awaited_once_with(123, 789)
+        embed = ctx.send_followup.await_args.kwargs["embed"]
+        assert "Failed to download the attachment (status 404)." in embed.description
+
+    @pytest.mark.asyncio
+    async def test_voice_message_followup_sends_input_audio(self):
+        """A Discord voice message has an audio/ogg attachment and no text."""
+        conversation, message = _followup_conversation_and_message(content="", stickers=[])
+        conversation.model = "gpt-6.3-astra"
+        message.attachments = [_audio_attachment()]
+        create = AsyncMock(return_value=_make_response(response_id="r2", output=[]))
+        cog = _chat_cog(create)
+        cog.conversation_histories[789] = conversation
+        fetch = AsyncMock(return_value=b"voice")
+
+        with (
+            patch("discord_openai.util.fetch_attachment_bytes", fetch),
+            patch("discord_openai.cogs.openai.chat.keep_typing", new=AsyncMock()),
+        ):
+            await handle_new_message_in_conversation(cog, message, conversation)
+
+        assert create.await_args.kwargs["input"] == [
+            {"role": "user", "content": [_audio_block(b"voice")]}
+        ]
+        assert conversation.previous_response_id == "r2"
+        assert conversation.input == []
+        assert "base64" not in repr(conversation.last_user_input)
+        assert cog.conversation_histories == {789: conversation}
+
+    @pytest.mark.asyncio
+    async def test_regenerate_downloads_the_audio_again(self):
+        conversation, _ = _followup_conversation_and_message(content="", stickers=[])
+        conversation.model = "gpt-6.3-astra"
+        conversation.set_last_user_input(
+            build_input_content("Again?", [_audio_attachment()]), message_id=111
+        )
+        create = AsyncMock(return_value=_make_response(response_id="r3", output=[]))
+        cog = _chat_cog(create)
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=123), channel=SimpleNamespace(send=AsyncMock())
+        )
+        fetch = AsyncMock(return_value=b"voice")
+
+        with (
+            patch("discord_openai.util.fetch_attachment_bytes", fetch),
+            patch("discord_openai.cogs.openai.chat.keep_typing", new=AsyncMock()),
+        ):
+            await regenerate_conversation_response(cog, interaction, conversation)
+
+        fetch.assert_awaited_once_with(_AUDIO_URL)
+        assert create.await_args.kwargs["input"][0]["content"][1] == _audio_block(b"voice")
+
+    @pytest.mark.asyncio
+    async def test_followup_refuses_audio_on_a_model_without_audio_input(self):
+        conversation, message = _followup_conversation_and_message(content="hi", stickers=[])
+        conversation.model = "gpt-6.2-astra"
+        message.attachments = [_audio_attachment()]
+        create = AsyncMock()
+        cog = _chat_cog(create)
+        cog.conversation_histories[789] = conversation
+        fetch = AsyncMock()
+
+        with patch("discord_openai.util.fetch_attachment_bytes", fetch):
+            await handle_new_message_in_conversation(cog, message, conversation)
+
+        create.assert_not_awaited()
+        fetch.assert_not_awaited()
+        cog._cleanup_conversation.assert_not_awaited()
+        assert cog.conversation_histories == {789: conversation}
+        embed = message.reply.await_args.kwargs["embed"]
+        assert embed.title == "Error"
+        assert "GPT-6.3 Astra" in embed.description
+
+    @pytest.mark.asyncio
+    async def test_followup_refuses_oversize_audio_and_keeps_the_conversation(self):
+        conversation, message = _followup_conversation_and_message(content="", stickers=[])
+        conversation.model = "gpt-6.3-astra"
+        message.attachments = [_audio_attachment(size=40 * 1024 * 1024)]
+        create = AsyncMock()
+        cog = _chat_cog(create)
+        cog.conversation_histories[789] = conversation
+
+        await handle_new_message_in_conversation(cog, message, conversation)
+
+        create.assert_not_awaited()
+        cog._cleanup_conversation.assert_not_awaited()
+        assert cog.conversation_histories == {789: conversation}
+        assert "`voice-message.ogg`" in message.reply.await_args.kwargs["embed"].description

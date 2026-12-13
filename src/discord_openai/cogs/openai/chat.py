@@ -13,15 +13,18 @@ from ...util import (
     PendingMcpApproval,
     ResponseParameters,
     UsageInfo,
+    audio_attachment_error,
     build_input_content,
     build_safety_identifier,
     extract_usage,
     format_openai_error,
     reasoning_effort_error,
     reasoning_mode_error,
+    resolve_audio_attachments,
     service_tier_error,
     truncate_text,
 )
+from .command_options import CHAT_MODEL_IDS
 from .embed_delivery import send_embed_batches
 from .embeds import (
     append_pricing_embed,
@@ -162,6 +165,18 @@ def _append_pending_approval_pricing_embed(
     )
 
 
+async def _request_payload(conversation: ResponseParameters) -> dict[str, Any]:
+    """Build the request body, downloading audio attachments for this request only.
+
+    The conversation keeps the attachment placeholders, so the base64 audio exists
+    only in the returned request body.
+    """
+    payload = conversation.to_dict()
+    if "input" in payload:
+        payload["input"] = await resolve_audio_attachments(payload["input"])
+    return payload
+
+
 def _resolve_conversation_tools(
     cog,
     conversation: ResponseParameters,
@@ -271,7 +286,7 @@ async def _run_followup_response(
 
         conversation.input = input_content
         conversation.set_last_user_input(input_content, message_id)
-        response = await cog.openai_client.responses.create(**conversation.to_dict())
+        response = await cog.openai_client.responses.create(**await _request_payload(conversation))
         response_text = get_response_text(response)
         tool_info = extract_tool_info(response)
         usage = extract_usage(response)
@@ -361,6 +376,12 @@ async def handle_new_message_in_conversation(
             ),
             logger=cog.logger,
         )
+        return
+
+    audio_error = audio_attachment_error(conversation.model, message.attachments)
+    if audio_error:
+        # Refused before any download or request; the conversation stays open.
+        await send_embed_batches(message.reply, embed=error_embed(audio_error), logger=cog.logger)
         return
 
     input_content = build_input_content(
@@ -715,7 +736,7 @@ async def run_chat_command(
         )
         return
 
-    tier_error = service_tier_error(model, service_tier)
+    tier_error = service_tier_error(model, service_tier, offered_models=CHAT_MODEL_IDS)
     if tier_error:
         await send_embed_batches(
             ctx.send_followup, embed=error_embed(tier_error), logger=cog.logger
@@ -724,7 +745,15 @@ async def run_chat_command(
     # "standard" is the API default and is never sent (mirrors reasoning_mode).
     requested_tier = None if service_tier == SERVICE_TIER_STANDARD else service_tier
 
-    input_content = build_input_content(prompt, [attachment] if attachment else [])
+    attachments = [attachment] if attachment else []
+    audio_error = audio_attachment_error(model, attachments)
+    if audio_error:
+        await send_embed_batches(
+            ctx.send_followup, embed=error_embed(audio_error), logger=cog.logger
+        )
+        return
+
+    input_content = build_input_content(prompt, attachments)
     selected_tool_names: list[str] = []
     if web_search:
         selected_tool_names.append("web_search")
@@ -753,7 +782,7 @@ async def run_chat_command(
         input=input_content,
         temperature=temperature,
         top_p=top_p,
-        reasoning=build_reasoning_config(model, reasoning_effort, reasoning_mode),
+        reasoning=build_reasoning_config(reasoning_effort, reasoning_mode),
         verbosity=verbosity,
         tools=tools,
         tool_names=selected_tool_names,
@@ -791,7 +820,7 @@ async def run_chat_command(
         if params.service_tier:
             description += f"**Service Tier:** {params.service_tier}\n"
 
-        response = await cog.openai_client.responses.create(**params.to_dict())
+        response = await cog.openai_client.responses.create(**await _request_payload(params))
         response_text = get_response_text(response)
         tool_info = extract_tool_info(response)
         usage = extract_usage(response)

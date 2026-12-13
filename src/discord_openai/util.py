@@ -1,5 +1,7 @@
+import base64
 import hashlib
 import hmac
+from collections.abc import Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, TypedDict
@@ -92,19 +94,23 @@ def extract_usage(response: Any) -> UsageInfo:
 # block, so a response reporting "ultrafast" is billed at standard rates. OpenAI
 # publishes it for gpt-6-astra and gpt-6.1-sol (6x standard) and for gpt-6.2-astra
 # and gpt-6.2-sol (3x standard through 2027-02-28, 6x from 2027-03-01); gpt-6-sol
-# rejects it.
+# and gpt-6.3-astra reject it.
 SERVICE_TIER_STANDARD = "standard"
 SERVICE_TIER_FAST = "fast"
 FAST_SERVICE_TIERS = frozenset({"fast", "priority"})
 
 
-def service_tier_error(model: str, service_tier: str | None) -> str | None:
+def service_tier_error(
+    model: str, service_tier: str | None, *, offered_models: Sequence[str]
+) -> str | None:
     """Return a user-facing error when ``model`` has no Fast-mode rate, else None.
 
     Fast mode is only offered for models the pricing page lists under its
     "Fast mode" tab (``FAST_TIER_PRICING``); anything else would be billed at
     the wrong rate, so it is rejected before the request, like an unsupported
-    reasoning effort.
+    reasoning effort. The refusal lists only ``offered_models`` (the chat menu, in
+    menu order) that have a fast rate: ``FAST_TIER_PRICING`` also holds rows kept
+    for historical costing of models that no longer exist.
     """
     if not service_tier or service_tier == SERVICE_TIER_STANDARD:
         return None
@@ -112,7 +118,9 @@ def service_tier_error(model: str, service_tier: str | None) -> str | None:
         return f"Service tier `{service_tier}` is not supported. Choose `fast` or leave it unset."
     if model in FAST_TIER_PRICING:
         return None
-    supported = ", ".join(f"`{model_id}`" for model_id in sorted(FAST_TIER_PRICING))
+    supported = ", ".join(
+        f"`{model_id}`" for model_id in offered_models if model_id in FAST_TIER_PRICING
+    )
     return (
         f"Fast mode is not offered for `{model}`. Leave service tier unset for this model. "
         f"Fast-mode models: {supported}."
@@ -287,8 +295,8 @@ def calculate_stt_cost(model: str, duration_seconds: float) -> float:
     return per_minute * (duration_seconds / 60.0)
 
 
-REASONING_MODELS = ["o3-pro", "o3"]
 DEEP_RESEARCH_MODELS = [
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6-astra",
@@ -308,15 +316,16 @@ CONTEXT_MANAGEMENT = [{"type": "compaction", "compact_threshold": 200_000}]
 # openai 3.6.0 marks `prompt_cache_retention` deprecated in favour of
 # `prompt_cache_options.ttl` (GPT-5.6+ only; "30m" or "12h"). The bot sends no ttl,
 # so the 30-minute default applies and cache writes bill at the 30-minute write rate. The
-# API still accepts "24h" on the GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 models and it
+# API still accepts "24h" on the GPT-5.6, GPT-6, GPT-6.1, GPT-6.2 and GPT-6.3 models and it
 # remains the correct setting for the older models, so no behaviour change yet —
 # revisit when the SDK or API rejects it.
 PROMPT_CACHE_RETENTION = "24h"
 
 # Input content types for Responses API
-# For multimodal input, use content blocks within a message item
-INPUT_TEXT_TYPE = "text"
-INPUT_IMAGE_TYPE = "image_url"
+# For multimodal input, use content blocks within a message item. The API rejects
+# the Chat Completions names (`image_url` as a block type) with a 400.
+INPUT_TEXT_TYPE = "input_text"
+INPUT_IMAGE_TYPE = "input_image"
 INPUT_FILE_TYPE = "input_file"
 
 # Image MIME type prefixes — everything else routes to input_file
@@ -364,18 +373,169 @@ def build_safety_identifier(user_id: int) -> str | None:
 def build_attachment_content_block(content_type: str | None, url: str) -> dict:
     """Return the appropriate Responses API content block for an attachment.
 
-    Images are sent as ``image_url`` blocks; all other supported file types
+    Images are sent as ``input_image`` blocks; all other supported file types
     (PDFs, documents, spreadsheets, code, etc.) are sent as ``input_file``
-    blocks using the ``file_url`` field.
+    blocks using the ``file_url`` field. Audio is handled by ``build_input_content``.
     """
     if content_type and content_type.split(";")[0].strip() in IMAGE_CONTENT_TYPES:
         return {"type": INPUT_IMAGE_TYPE, "image_url": url}
     return {"type": INPUT_FILE_TYPE, "file_url": url}
 
 
+# Audio input (Responses API `input_audio`). Only these models accept it; others return
+# 400 "Audio input is not supported by this model.", and an audio file sent as
+# `input_file` returns 400 `unsupported_file`, so audio attachments on any other model
+# are refused before the request.
+AUDIO_INPUT_MODELS = frozenset({"gpt-6.3-astra"})
+AUDIO_INPUT_MODEL_LABEL = "GPT-6.3 Astra (`gpt-6.3-astra`)"
+INPUT_AUDIO_TYPE = "input_audio"
+# `/openai-tools stt` translation runs on this model through `input_audio`.
+STT_TRANSLATION_MODEL = "gpt-6.3-astra"
+# Inline audio is sent as a base64 data URL, which the API caps at 50 MiB including the
+# `data:<type>;base64,` prefix. Remote URLs are not accepted for audio.
+INLINE_AUDIO_DATA_URL_MAX_BYTES = 50 * 1024 * 1024
+# Placeholder block for a Discord audio attachment. It holds the attachment URL, not
+# the audio, so stored conversation input never keeps the base64 payload;
+# `resolve_audio_attachments` downloads the audio and swaps in the `input_audio` block
+# for the request only.
+AUDIO_ATTACHMENT_REF_TYPE = "discord_audio_attachment"
+
+# Media types the audio guide lists for inline audio, plus the aliases browsers and
+# Discord use for the same formats. A video container is sent as its audio type.
+_AUDIO_MEDIA_TYPE_ALIASES = {
+    "audio/wav": "audio/wav",
+    "audio/x-wav": "audio/wav",
+    "audio/wave": "audio/wav",
+    "audio/vnd.wave": "audio/wav",
+    "audio/mpeg": "audio/mpeg",
+    "audio/mp3": "audio/mpeg",
+    "audio/mpeg3": "audio/mpeg",
+    "audio/x-mpeg": "audio/mpeg",
+    "audio/mp4": "audio/mp4",
+    "audio/x-m4a": "audio/mp4",
+    "audio/m4a": "audio/mp4",
+    "audio/webm": "audio/webm",
+    "audio/ogg": "audio/ogg",
+    "audio/opus": "audio/ogg",
+    "application/ogg": "audio/ogg",
+    "video/mp4": "audio/mp4",
+    "video/webm": "audio/webm",
+    "video/mpeg": "audio/mpeg",
+}
+_AUDIO_MEDIA_TYPE_BY_EXTENSION = {
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "mpga": "audio/mpeg",
+    "mpeg": "audio/mpeg",
+    "mpg": "audio/mpeg",
+    "m4a": "audio/mp4",
+    "mp4": "audio/mp4",
+    "webm": "audio/webm",
+    "ogg": "audio/ogg",
+    "oga": "audio/ogg",
+    "opus": "audio/ogg",
+}
+
+
+def _bare_media_type(content_type: str | None) -> str:
+    return (content_type or "").split(";")[0].strip().lower()
+
+
+def is_audio_content_type(content_type: str | None) -> bool:
+    """True when a Discord attachment's content type is ``audio/*``."""
+    return _bare_media_type(content_type).startswith("audio/")
+
+
+def audio_media_type(content_type: str | None, filename: str | None = None) -> str | None:
+    """Return the media type to put in an inline audio data URL, or None when unknown.
+
+    A known alias maps to the type the audio guide lists; any other ``audio/*`` type
+    is passed through; otherwise the file extension decides.
+    """
+    bare = _bare_media_type(content_type)
+    if bare in _AUDIO_MEDIA_TYPE_ALIASES:
+        return _AUDIO_MEDIA_TYPE_ALIASES[bare]
+    if bare.startswith("audio/"):
+        return bare
+    if filename and "." in filename:
+        return _AUDIO_MEDIA_TYPE_BY_EXTENSION.get(filename.rsplit(".", 1)[-1].lower())
+    return None
+
+
+def _data_url_prefix(media_type: str) -> str:
+    return f"data:{media_type};base64,"
+
+
+def inline_audio_size_error(size: int, media_type: str, filename: str | None = None) -> str | None:
+    """Return a user-facing error when ``size`` bytes of audio exceed the inline limit."""
+    data_url_length = len(_data_url_prefix(media_type)) + 4 * ((size + 2) // 3)
+    if data_url_length <= INLINE_AUDIO_DATA_URL_MAX_BYTES:
+        return None
+    max_bytes = (INLINE_AUDIO_DATA_URL_MAX_BYTES - len(_data_url_prefix(media_type))) // 4 * 3
+    name = f"`{filename}` " if filename else ""
+    return (
+        f"The audio file {name}is {size / 1_048_576:.1f} MiB. "
+        f"Audio sent to the model can be at most {max_bytes / 1_048_576:.1f} MiB."
+    )
+
+
+def build_input_audio_block(audio: bytes, media_type: str) -> dict[str, str]:
+    """Return an ``input_audio`` content block carrying ``audio`` as a base64 data URL."""
+    encoded = base64.b64encode(audio).decode("ascii")
+    return {"type": INPUT_AUDIO_TYPE, "audio_url": _data_url_prefix(media_type) + encoded}
+
+
+def audio_attachment_error(model: str, attachments: Sequence[Any]) -> str | None:
+    """Return a user-facing error for an audio attachment ``model`` cannot take, else None.
+
+    Checked before any download or request: audio needs a model in AUDIO_INPUT_MODELS
+    and must fit the inline data-URL limit.
+    """
+    for attachment in attachments:
+        content_type = getattr(attachment, "content_type", None)
+        if not is_audio_content_type(content_type):
+            continue
+        if model not in AUDIO_INPUT_MODELS:
+            return (
+                f"`{model}` does not accept audio attachments. "
+                f"Audio needs {AUDIO_INPUT_MODEL_LABEL}."
+            )
+        media_type = audio_media_type(content_type) or _bare_media_type(content_type)
+        size = getattr(attachment, "size", None)
+        if isinstance(size, int):
+            error = inline_audio_size_error(size, media_type, getattr(attachment, "filename", None))
+            if error:
+                return error
+    return None
+
+
+async def resolve_audio_attachments(input_content: Any) -> Any:
+    """Return ``input_content`` with each audio placeholder replaced by an ``input_audio`` block.
+
+    Downloads each referenced attachment. The result is meant for one request only;
+    ``input_content`` itself is not modified, so stored input keeps only the URL.
+    Input without a placeholder is returned unchanged.
+    """
+    if not isinstance(input_content, list):
+        return input_content
+    resolved: list[Any] = []
+    changed = False
+    for item in input_content:
+        if isinstance(item, dict) and isinstance(item.get("content"), list):
+            content = await resolve_audio_attachments(item["content"])
+            if content is not item["content"]:
+                item = {**item, "content": content}
+                changed = True
+        elif isinstance(item, dict) and item.get("type") == AUDIO_ATTACHMENT_REF_TYPE:
+            audio = await fetch_attachment_bytes(item["url"])
+            item = build_input_audio_block(audio, item["media_type"])
+            changed = True
+        resolved.append(item)
+    return resolved if changed else input_content
+
+
 # Reasoning effort levels
 REASONING_EFFORT_NONE = "none"
-REASONING_EFFORT_MINIMAL = "minimal"
 REASONING_EFFORT_LOW = "low"
 REASONING_EFFORT_MEDIUM = "medium"
 REASONING_EFFORT_HIGH = "high"
@@ -385,7 +545,6 @@ REASONING_EFFORT_MAX = "max"
 # Menu order; used to render the "supported values" list in validation errors.
 REASONING_EFFORT_ORDER = (
     REASONING_EFFORT_NONE,
-    REASONING_EFFORT_MINIMAL,
     REASONING_EFFORT_LOW,
     REASONING_EFFORT_MEDIUM,
     REASONING_EFFORT_HIGH,
@@ -397,28 +556,26 @@ REASONING_EFFORT_ORDER = (
 # Responses payload (ResponseParameters.to_dict() + max_output_tokens=16): a 400
 # `unsupported_value` on reasoning.effort = rejected; any other outcome, including
 # status=incomplete, = accepted. Probed 2026-07-13 (5.6 minimal), 2026-08-28 and
-# 2026-09-15 (gpt-6-astra):
-#   gpt-6.2-astra, gpt-6.2-sol,
-#   gpt-6-astra, gpt-6.1-sol         low/medium/high/xhigh/max       (reject none, minimal)
+# 2026-09-15 (gpt-6-astra); see provider-history.md for later probes:
+#   gpt-6.3-astra, gpt-6.2-astra,
+#   gpt-6.2-sol, gpt-6-astra,
+#   gpt-6.1-sol                      low/medium/high/xhigh/max       (reject none, minimal)
 #   gpt-6-sol/-luna                  none/low/medium/high/xhigh/max  (reject minimal)
 #   gpt-5.6-sol/-terra/-luna         none/low/medium/high/xhigh/max  (reject minimal)
 #   gpt-5.5, gpt-5.4, gpt-5.4-mini,
 #   gpt-5.4-nano, gpt-5.2            none/low/medium/high/xhigh      (reject minimal, max)
-#   gpt-5.1                          none/low/medium/high
-#   gpt-5, gpt-5-mini, gpt-5-nano    minimal/low/medium/high         (reject none)
+#   gpt-5.1                          none/low/medium/high            (reject minimal)
 #   gpt-5.5-pro, gpt-5.4-pro,
-#   gpt-5.2-pro                      medium/high/xhigh
-#   gpt-5-pro                        high only
-#   o3, o3-pro                       low/medium/high
+#   gpt-5.2-pro                      medium/high/xhigh               (reject minimal)
+# No menu model accepts `minimal`, so it is not offered.
 # Non-reasoning menu models (gpt-4.1*, gpt-4o-mini) and un-probed ids are absent;
 # an explicit effort is rejected locally for those models rather than sent to the API.
 _EFFORTS_GPT_6_ASTRA = frozenset({"low", "medium", "high", "xhigh", "max"})
 _EFFORTS_NONE_TO_MAX = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
 _EFFORTS_GPT_5_2_TO_5_5 = frozenset({"none", "low", "medium", "high", "xhigh"})
 _EFFORTS_PRO = frozenset({"medium", "high", "xhigh"})
-_EFFORTS_GPT_5_BASE = frozenset({"minimal", "low", "medium", "high"})
-_EFFORTS_O_SERIES = frozenset({"low", "medium", "high"})
 SUPPORTED_REASONING_EFFORTS: dict[str, frozenset[str]] = {
+    "gpt-6.3-astra": _EFFORTS_GPT_6_ASTRA,
     "gpt-6.2-astra": _EFFORTS_GPT_6_ASTRA,
     "gpt-6.2-sol": _EFFORTS_GPT_6_ASTRA,
     "gpt-6-astra": _EFFORTS_GPT_6_ASTRA,
@@ -438,12 +595,6 @@ SUPPORTED_REASONING_EFFORTS: dict[str, frozenset[str]] = {
     "gpt-5.2-pro": _EFFORTS_PRO,
     "gpt-5.2": _EFFORTS_GPT_5_2_TO_5_5,
     "gpt-5.1": frozenset({"none", "low", "medium", "high"}),
-    "gpt-5-pro": frozenset({"high"}),
-    "gpt-5": _EFFORTS_GPT_5_BASE,
-    "gpt-5-mini": _EFFORTS_GPT_5_BASE,
-    "gpt-5-nano": _EFFORTS_GPT_5_BASE,
-    "o3-pro": _EFFORTS_O_SERIES,
-    "o3": _EFFORTS_O_SERIES,
 }
 
 
@@ -482,14 +633,16 @@ REASONING_MODE_PRO = "pro"
 # excluded on purpose. Mode and effort are independent. Pro bills at the model's
 # standard token rates but on far more tokens (~1.5k fixed input overhead per call,
 # roughly 4-6x per turn, tool schemas and history multiplied), so pricing.yaml needs
-# nothing: extract_usage already captures the inflated usage. The GPT-6 models,
-# gpt-6.1-sol and the GPT-6.2 models accept pro as well.
+# nothing: extract_usage already captures the inflated usage. The GPT-6, GPT-6.1 and
+# GPT-6.2 models accept pro as well; gpt-6.3-astra returns 400 on reasoning.mode and
+# is absent.
 PRO_MODE_MODELS = frozenset(
     {
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6-astra",
         "gpt-6.1-sol",
+        "gpt-6.1-terra",
         "gpt-6-sol",
         "gpt-6-luna",
         "gpt-5.6-sol",
@@ -517,22 +670,19 @@ def reasoning_mode_error(model: str, reasoning_mode: str | None) -> str | None:
 
 
 # Models that reject temperature/top_p outright, whatever the reasoning effort (400
-# "Unsupported parameter: 'temperature'"): the GPT-6.2 models, gpt-6-astra,
-# gpt-6.1-sol, the gpt-5 base trio and the Pro tiers. None of them has a `none`
-# effort to lift the restriction.
+# "Unsupported parameter: 'temperature'"): gpt-6.3-astra, the GPT-6.2 models,
+# gpt-6-astra, gpt-6.1-sol and the Pro tiers. None of them has a `none` effort to
+# lift the restriction.
 NO_SAMPLING_MODELS = frozenset(
     {
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6-astra",
         "gpt-6.1-sol",
-        "gpt-5",
-        "gpt-5-mini",
-        "gpt-5-nano",
         "gpt-5.5-pro",
         "gpt-5.4-pro",
         "gpt-5.2-pro",
-        "gpt-5-pro",
     }
 )
 
@@ -569,7 +719,7 @@ class ResponseParameters:
 
     def __init__(
         self,
-        model: str = "gpt-6.2-astra",
+        model: str = "gpt-6.3-astra",
         instructions: str = "You are a helpful assistant.",
         input: Any = None,  # Can be string or list of content items
         previous_response_id: str | None = None,
@@ -605,18 +755,10 @@ class ResponseParameters:
 
         # Handle model-specific reasoning and temperature/top_p restrictions.
         self.reasoning = reasoning
-        if model in REASONING_MODELS:
-            # o-series: reasoning required, temperature/top_p not supported.
-            self.temperature = None
-            self.top_p = None
-            self.reasoning = (
-                reasoning if reasoning else {"effort": REASONING_EFFORT_MEDIUM, "summary": "auto"}
-            )
-        elif model in NO_SAMPLING_MODELS:
+        if model in NO_SAMPLING_MODELS:
             # These models reject temperature/top_p at every effort.
             self.temperature = None
             self.top_p = None
-            self.reasoning = reasoning
         else:
             # GPT-6 Sol/Luna, GPT-5.6/5.5/5.4/5.2/5.1, GPT-4.x, etc.
             # temperature/top_p are not supported when reasoning effort is not "none".
@@ -764,7 +906,7 @@ class ResearchParameters:
     def __init__(
         self,
         prompt: str = "",
-        model: str = "gpt-6.2-astra",
+        model: str = "gpt-6.3-astra",
         file_search: bool = False,
         code_interpreter: bool = False,
         safety_identifier: str | None = None,
@@ -950,8 +1092,11 @@ def format_openai_error(error: Exception) -> str:
 def build_input_content(text: str | None, attachments: list) -> Any:
     """Build Responses API input from text and optional Discord attachments.
 
-    Returns a plain string when there are no attachments, or a list of
-    content blocks when multimodal input is needed.
+    Returns a plain string when there are no attachments, or a one-item list
+    holding a user message with the content blocks when multimodal input is
+    needed: the Responses API takes content blocks only inside a message.
+    An ``audio/*`` attachment becomes an ``AUDIO_ATTACHMENT_REF_TYPE`` placeholder
+    that ``resolve_audio_attachments`` turns into ``input_audio`` at request time.
     """
     if not attachments:
         return text or ""
@@ -961,9 +1106,21 @@ def build_input_content(text: str | None, attachments: list) -> Any:
     for att in attachments:
         content_type = getattr(att, "content_type", None)
         url = getattr(att, "url", None)
-        if content_type and url:
+        if not (content_type and url):
+            continue
+        if is_audio_content_type(content_type):
+            content.append(
+                {
+                    "type": AUDIO_ATTACHMENT_REF_TYPE,
+                    "url": url,
+                    "media_type": audio_media_type(content_type) or _bare_media_type(content_type),
+                }
+            )
+        else:
             content.append(build_attachment_content_block(content_type, url))
-    return content if content else (text or "")
+    if not content:
+        return text or ""
+    return [{"role": "user", "content": content}]
 
 
 async def fetch_attachment_bytes(url: str) -> bytes:

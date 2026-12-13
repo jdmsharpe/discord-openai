@@ -1,11 +1,14 @@
+import base64
+import copy
 import hashlib
 import hmac
 import importlib
+import re
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import ClassVar
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 import pytest
@@ -15,34 +18,40 @@ import discord_openai
 import discord_openai.config
 import discord_openai.config.auth
 import discord_openai.util
+from discord_openai.cogs.openai.command_options import CHAT_MODEL_IDS
 from discord_openai.cogs.openai.tooling import (
     TOOL_CODE_INTERPRETER,
     TOOL_FILE_SEARCH,
     TOOL_SHELL,
     TOOL_WEB_SEARCH,
 )
+from discord_openai.config.mcp import CONNECTOR_UNSUPPORTED_MODELS
 from discord_openai.util import (
+    AUDIO_ATTACHMENT_REF_TYPE,
+    AUDIO_INPUT_MODELS,
     CACHE_WRITE_PRICING,
     CACHED_INPUT_PRICING,
     CONTEXT_MANAGEMENT,
     DEEP_RESEARCH_MODELS,
     FAST_SERVICE_TIERS,
+    FAST_TIER_PRICING,
     IMAGE_BACKGROUND_TRANSPARENT,
     IMAGE_PRICING,
     IMAGE_PRICING_DEFAULTS,
+    INLINE_AUDIO_DATA_URL_MAX_BYTES,
     INPUT_FILE_TYPE,
     INPUT_IMAGE_TYPE,
     INPUT_TEXT_TYPE,
+    LONG_CONTEXT_PRICING,
     MODEL_PRICING,
     NO_SAMPLING_MODELS,
     PRO_MODE_MODELS,
     PROMPT_CACHE_RETENTION,
     REASONING_BY_DEFAULT_MODELS,
-    REASONING_EFFORT_HIGH,
-    REASONING_EFFORT_MEDIUM,
     REASONING_EFFORT_ORDER,
     SAFETY_IDENTIFIER_KEY_LABEL,
     STT_PRICING_PER_MINUTE,
+    STT_TRANSLATION_MODEL,
     SUPPORTED_REASONING_EFFORTS,
     TTS_PRICING_PER_CHAR,
     ImageGenerationParameters,
@@ -51,7 +60,10 @@ from discord_openai.util import (
     TextToSpeechParameters,
     _extract_response_error_info,
     _parse_error_payload,
+    audio_attachment_error,
+    audio_media_type,
     build_attachment_content_block,
+    build_input_audio_block,
     build_input_content,
     build_safety_identifier,
     calculate_cost,
@@ -66,8 +78,10 @@ from discord_openai.util import (
     extract_usage,
     format_openai_error,
     image_quality_error,
+    inline_audio_size_error,
     reasoning_effort_error,
     reasoning_mode_error,
+    resolve_audio_attachments,
     service_tier_error,
     truncate_text,
 )
@@ -97,41 +111,22 @@ class TestResponseParameters:
         assert "reasoning" not in result
         assert "previous_response_id" not in result
 
-    def test_default_model_is_gpt_6_2_astra(self):
-        """Guard the promoted default: gpt-6.2-astra, priced, and menu-selectable."""
-        params = ResponseParameters()
-        assert params.model == "gpt-6.2-astra"
+    def test_default_model_is_gpt_6_3_astra(self):
+        """Guard the promoted default: gpt-6.3-astra, priced, and menu-selectable."""
+        params = ResponseParameters(temperature=0.7, top_p=0.9)
+        assert params.model == "gpt-6.3-astra"
         payload = params.to_dict()
-        assert payload["model"] == "gpt-6.2-astra"
+        assert payload["model"] == "gpt-6.3-astra"
         assert "temperature" not in payload
         assert "top_p" not in payload
-        assert "gpt-6.2-astra" in MODEL_PRICING
+        assert "reasoning" not in payload
+        assert "gpt-6.3-astra" in MODEL_PRICING
 
-    def test_reasoning_model_behavior(self):
-        """Test that reasoning models use reasoning parameter instead of temperature/top_p."""
-        params = ResponseParameters(
-            model="o3",  # Reasoning model
-            instructions="Test instructions",
-            input=[{"type": INPUT_TEXT_TYPE, "text": "Test"}],
-            temperature=0.5,  # Should be ignored
-            top_p=0.8,  # Should be ignored
-        )
-        result = params.to_dict()
-        assert result["model"] == "o3"
-        assert "temperature" not in result
-        assert "top_p" not in result
-        assert "reasoning" in result
-        assert result["reasoning"]["effort"] == REASONING_EFFORT_MEDIUM
-
-    def test_reasoning_model_custom_effort(self):
-        """Test that custom reasoning effort is respected."""
-        params = ResponseParameters(
-            model="o3",
-            input=[{"type": INPUT_TEXT_TYPE, "text": "Test"}],
-            reasoning={"effort": REASONING_EFFORT_HIGH},
-        )
-        result = params.to_dict()
-        assert result["reasoning"]["effort"] == REASONING_EFFORT_HIGH
+    def test_no_model_gets_a_forced_reasoning_effort(self):
+        """No reasoning config is added when the request names no effort or mode."""
+        for model in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-5.5-pro", "gpt-5.4", "gpt-4.1"):
+            payload = ResponseParameters(model=model).to_dict()
+            assert "reasoning" not in payload, model
 
     def test_non_reasoning_model_behavior(self):
         """Test that non-reasoning models use temperature and top_p."""
@@ -145,19 +140,6 @@ class TestResponseParameters:
         assert result["temperature"] == 0.7
         assert result["top_p"] == 0.9
         assert "reasoning" not in result
-
-    def test_gpt5_no_temp_models_strip_temperature(self):
-        """Test that gpt-5, gpt-5-mini, gpt-5-nano never allow temperature/top_p."""
-        for model in ("gpt-5", "gpt-5-mini", "gpt-5-nano"):
-            params = ResponseParameters(
-                model=model,
-                input=[{"type": INPUT_TEXT_TYPE, "text": "Test"}],
-                temperature=0.7,
-                top_p=0.9,
-            )
-            result = params.to_dict()
-            assert "temperature" not in result, f"{model} should strip temperature"
-            assert "top_p" not in result, f"{model} should strip top_p"
 
     def test_reasoning_effort_strips_temperature(self):
         """Test that temperature/top_p are stripped when reasoning effort is not none."""
@@ -257,8 +239,8 @@ class TestResponseParameters:
         )
         result = params.to_dict()
         assert len(result["input"]) == 2
-        assert result["input"][0]["type"] == "text"
-        assert result["input"][1]["type"] == "image_url"
+        assert result["input"][0]["type"] == "input_text"
+        assert result["input"][1]["type"] == "input_image"
 
     def test_discord_fields_excluded(self):
         """Test that Discord-specific fields are not included in to_dict."""
@@ -493,7 +475,7 @@ class TestResearchParameters:
     def test_defaults(self):
         params = ResearchParameters(prompt="Test research")
         assert params.prompt == "Test research"
-        assert params.model == "gpt-6.2-astra"
+        assert params.model == "gpt-6.3-astra"
         assert params.file_search is False
         assert params.code_interpreter is False
 
@@ -501,7 +483,7 @@ class TestResearchParameters:
         params = ResearchParameters(prompt="What is quantum computing?")
         tools = [TOOL_WEB_SEARCH]
         result = params.to_dict(tools)
-        assert result["model"] == "gpt-6.2-astra"
+        assert result["model"] == "gpt-6.3-astra"
         assert result["input"] == "What is quantum computing?"
         assert result["tools"] == [TOOL_WEB_SEARCH]
         assert result["background"] is True
@@ -521,6 +503,7 @@ class TestResearchParameters:
 
     def test_deep_research_models_constant(self):
         assert DEEP_RESEARCH_MODELS == [
+            "gpt-6.3-astra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6-astra",
@@ -664,6 +647,7 @@ class TestBuildAttachmentContentBlock:
 
 class TestModelPricing:
     CHAT_MODELS: ClassVar[list[str]] = [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-5.6-sol",
@@ -881,6 +865,7 @@ class TestModelPricing:
     # against the official pricing page 2026-08-18.
     CACHED_DISCOUNT_BY_MODEL: ClassVar[dict[str, float]] = {
         # gpt-5 family and newer: 90% off
+        "gpt-6.3-astra": 0.05,
         "gpt-6.2-astra": 0.05,  # cache reads are 0.05x of the uncached input rate
         "gpt-6.2-sol": 0.05,
         "gpt-6-astra": 0.10,
@@ -951,12 +936,22 @@ class TestModelPricing:
 
 
 class TestGpt62CostVectors:
-    """Literal dollar amounts for the GPT-6.2 models, worked by hand from the pricing page
+    """Literal dollar amounts for GPT-6.3 Astra and the GPT-6.2 models, worked by hand from
+    the pricing page
     (per 1M tokens: input / cached / cache write / output). They deliberately avoid the
     code's own formula so a wrong rate or a wrong tier choice fails here."""
 
     # (model, input, output, cached, cache_write, service_tier, expected dollars)
     VECTORS: ClassVar[list[tuple[str, int, int, int, int, str | None, float]]] = [
+        # GPT-6.3 Astra has the GPT-6.2 Astra rates.
+        # 60k ordinary $0.48 + 100k cached $0.04 + 40k written $0.40 + 10k output $0.40
+        ("gpt-6.3-astra", 200_000, 10_000, 100_000, 40_000, None, 1.32),
+        # long context: 150k ordinary $2.40 + 100k cached $0.08 + 50k written $1.00 + 1k $0.06
+        ("gpt-6.3-astra", 300_000, 1_000, 100_000, 50_000, None, 3.54),
+        # fast: 50k ordinary $0.80 + 40k cached $0.032 + 10k written $0.20 + 10k output $0.80
+        ("gpt-6.3-astra", 100_000, 10_000, 40_000, 10_000, "fast", 1.832),
+        # fast long context: 150k $4.80 + 100k cached $0.16 + 50k written $2.00 + 1k $0.12
+        ("gpt-6.3-astra", 300_000, 1_000, 100_000, 50_000, "fast", 7.08),
         # Astra standard $8 / $0.40 / $10 / $40
         # 200k input $1.60 + 100k output $4.00
         ("gpt-6.2-astra", 200_000, 100_000, 0, 0, None, 5.60),
@@ -1446,6 +1441,7 @@ class TestSupportedReasoningEfforts:
     # Probed with the bot's Responses payload, max_output_tokens=16, one call per
     # effort: 2026-07-13 (5.6 minimal) and 2026-08-28 (everything else).
     PROBED: ClassVar[dict[str, set[str]]] = {
+        "gpt-6.3-astra": {"low", "medium", "high", "xhigh", "max"},  # 2026-12-12
         "gpt-6.2-astra": {"low", "medium", "high", "xhigh", "max"},  # 2026-11-20
         "gpt-6.2-sol": {"low", "medium", "high", "xhigh", "max"},  # 2026-11-20
         "gpt-6-astra": {"low", "medium", "high", "xhigh", "max"},  # 2026-09-15
@@ -1462,15 +1458,9 @@ class TestSupportedReasoningEfforts:
         "gpt-5.4-nano": {"none", "low", "medium", "high", "xhigh"},
         "gpt-5.2": {"none", "low", "medium", "high", "xhigh"},
         "gpt-5.1": {"none", "low", "medium", "high"},
-        "gpt-5": {"minimal", "low", "medium", "high"},
-        "gpt-5-mini": {"minimal", "low", "medium", "high"},
-        "gpt-5-nano": {"minimal", "low", "medium", "high"},
         "gpt-5.5-pro": {"medium", "high", "xhigh"},
         "gpt-5.4-pro": {"medium", "high", "xhigh"},
         "gpt-5.2-pro": {"medium", "high", "xhigh"},
-        "gpt-5-pro": {"high"},
-        "o3": {"low", "medium", "high"},
-        "o3-pro": {"low", "medium", "high"},
     }
 
     def test_map_matches_probed_results(self):
@@ -1486,6 +1476,8 @@ class TestSupportedReasoningEfforts:
     @pytest.mark.parametrize(
         "model,effort",
         [
+            ("gpt-6.3-astra", "none"),
+            ("gpt-6.3-astra", "minimal"),
             ("gpt-6.2-astra", "none"),
             ("gpt-6.2-astra", "minimal"),
             ("gpt-6.2-sol", "none"),
@@ -1497,9 +1489,9 @@ class TestSupportedReasoningEfforts:
             ("gpt-6-sol", "minimal"),
             ("gpt-6-luna", "minimal"),
             ("gpt-5.6-sol", "minimal"),
-            ("gpt-5", "none"),
+            ("gpt-5.1", "minimal"),
             ("gpt-5.5", "max"),
-            ("o3", "xhigh"),
+            ("gpt-5.5-pro", "low"),
         ],
     )
     def test_rejects_unsupported_combination(self, model, effort):
@@ -1515,6 +1507,8 @@ class TestSupportedReasoningEfforts:
             ("gpt-5.1", "none"),
             ("gpt-6-sol", "none"),
             ("gpt-6-luna", "max"),
+            ("gpt-6.3-astra", "max"),
+            ("gpt-6.3-astra", "low"),
             ("gpt-6.2-astra", "max"),
             ("gpt-6.2-sol", "low"),
         ],
@@ -1533,9 +1527,15 @@ class TestSupportedReasoningEfforts:
         assert "Leave reasoning effort unset" in error
 
     def test_error_lists_supported_values_in_menu_order(self):
-        error = reasoning_effort_error("gpt-5", "none")
+        error = reasoning_effort_error("gpt-6.2-astra", "none")
         assert error is not None
-        assert error.endswith("Supported values: `minimal`, `low`, `medium`, `high`.")
+        assert error.endswith("Supported values: `low`, `medium`, `high`, `xhigh`, `max`.")
+
+    def test_no_model_accepts_minimal(self):
+        """`minimal` is not offered: no mapped model accepts it and it is not a known effort."""
+        assert "minimal" not in REASONING_EFFORT_ORDER
+        for model, efforts in SUPPORTED_REASONING_EFFORTS.items():
+            assert "minimal" not in efforts, model
 
 
 class TestReasoningModeError:
@@ -1546,6 +1546,7 @@ class TestReasoningModeError:
         "gpt-6.2-sol",
         "gpt-6-astra",
         "gpt-6.1-sol",
+        "gpt-6.1-terra",
         "gpt-6-sol",
         "gpt-6-luna",
         "gpt-5.6-sol",
@@ -1554,14 +1555,16 @@ class TestReasoningModeError:
     }
 
     def test_pro_mode_models_match_probed_results(self):
-        """Exact pin (probed 2026-08-28): gpt-5.5 400s on reasoning.mode, 5.5-pro is a no-op."""
+        """Exact pin: gpt-5.5 and gpt-6.3-astra return 400 on reasoning.mode, 5.5-pro is a no-op."""
         assert set(PRO_MODE_MODELS) == self.PRO_IDS
 
     @pytest.mark.parametrize("model", sorted(PRO_IDS))
-    def test_accepts_pro_on_gpt_5_6(self, model):
+    def test_accepts_pro_on_every_pinned_model(self, model):
         assert reasoning_mode_error(model, "pro") is None
 
-    @pytest.mark.parametrize("model", ["gpt-5.5", "gpt-5.5-pro", "o3", "gpt-4.1"])
+    @pytest.mark.parametrize(
+        "model", ["gpt-6.3-astra", "gpt-5.5", "gpt-5.5-pro", "gpt-5.4", "gpt-4.1"]
+    )
     def test_rejects_pro_elsewhere_and_lists_supported_ids(self, model):
         error = reasoning_mode_error(model, "pro")
         assert error is not None
@@ -1570,10 +1573,18 @@ class TestReasoningModeError:
         for supported in self.PRO_IDS:
             assert f"`{supported}`" in error
 
-    @pytest.mark.parametrize("model", ["gpt-5.5", "gpt-5.6-sol", "o3"])
+    @pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-5.5", "gpt-5.6-sol", "gpt-5.4"])
     @pytest.mark.parametrize("mode", [None, "", "standard"])
     def test_unset_and_standard_pass_through(self, model, mode):
         assert reasoning_mode_error(model, mode) is None
+
+
+def _message_blocks(result):
+    """Return the content blocks of the single user message ``build_input_content`` builds."""
+    assert isinstance(result, list)
+    assert len(result) == 1
+    assert result[0]["role"] == "user"
+    return result[0]["content"]
 
 
 class TestBuildInputContent:
@@ -1594,31 +1605,29 @@ class TestBuildInputContent:
         att = MagicMock()
         att.content_type = "image/png"
         att.url = "https://cdn.example.com/photo.png"
-        result = build_input_content("Describe this", [att])
-        assert isinstance(result, list)
-        assert len(result) == 2
-        assert result[0] == {"type": "text", "text": "Describe this"}
-        assert result[1]["type"] == "image_url"
-        assert result[1]["image_url"] == "https://cdn.example.com/photo.png"
+        blocks = _message_blocks(build_input_content("Describe this", [att]))
+        assert blocks == [
+            {"type": "input_text", "text": "Describe this"},
+            {"type": "input_image", "image_url": "https://cdn.example.com/photo.png"},
+        ]
 
     def test_text_with_file_attachment(self):
         att = MagicMock()
         att.content_type = "application/pdf"
         att.url = "https://cdn.example.com/doc.pdf"
-        result = build_input_content("Read this", [att])
-        assert isinstance(result, list)
-        assert len(result) == 2
-        assert result[1]["type"] == "input_file"
-        assert result[1]["file_url"] == "https://cdn.example.com/doc.pdf"
+        blocks = _message_blocks(build_input_content("Read this", [att]))
+        assert blocks == [
+            {"type": "input_text", "text": "Read this"},
+            {"type": "input_file", "file_url": "https://cdn.example.com/doc.pdf"},
+        ]
 
     def test_no_text_with_attachment(self):
         att = MagicMock()
         att.content_type = "image/jpeg"
         att.url = "https://cdn.example.com/img.jpg"
-        result = build_input_content(None, [att])
-        assert isinstance(result, list)
-        assert len(result) == 1
-        assert result[0]["type"] == "image_url"
+        blocks = _message_blocks(build_input_content(None, [att]))
+        assert len(blocks) == 1
+        assert blocks[0]["type"] == "input_image"
 
     def test_multiple_attachments(self):
         att1 = MagicMock()
@@ -1627,28 +1636,24 @@ class TestBuildInputContent:
         att2 = MagicMock()
         att2.content_type = "application/pdf"
         att2.url = "https://cdn.example.com/b.pdf"
-        result = build_input_content("Check these", [att1, att2])
-        assert isinstance(result, list)
-        assert len(result) == 3  # text + 2 attachments
+        blocks = _message_blocks(build_input_content("Check these", [att1, att2]))
+        assert len(blocks) == 3  # text + 2 attachments
 
     def test_attachment_missing_url_skipped(self):
         att = MagicMock()
         att.content_type = "image/png"
         att.url = None
-        result = build_input_content("Hello", [att])
+        blocks = _message_blocks(build_input_content("Hello", [att]))
         # Attachment with None url is skipped, only text remains
-        assert isinstance(result, list)
-        assert len(result) == 1
-        assert result[0]["type"] == "text"
+        assert blocks == [{"type": "input_text", "text": "Hello"}]
 
     def test_attachment_missing_content_type_skipped(self):
         att = MagicMock()
         att.content_type = None
         att.url = "https://cdn.example.com/mystery"
-        result = build_input_content("Hello", [att])
+        blocks = _message_blocks(build_input_content("Hello", [att]))
         # content_type is None, so the `content_type and url` check fails
-        assert isinstance(result, list)
-        assert len(result) == 1
+        assert blocks == [{"type": "input_text", "text": "Hello"}]
 
     def test_all_attachments_invalid_falls_back(self):
         """If all attachments are skipped, returns text or empty string."""
@@ -1658,6 +1663,120 @@ class TestBuildInputContent:
         result = build_input_content(None, [att])
         # content is empty list, falls back to text or ""
         assert result == ""
+
+    def test_audio_attachment_becomes_a_url_placeholder(self):
+        """Stored input holds the attachment URL; the audio is downloaded per request."""
+        att = SimpleNamespace(
+            content_type="audio/ogg", url="https://cdn.example.com/voice-message.ogg", size=10
+        )
+        blocks = _message_blocks(build_input_content(None, [att]))
+        assert blocks == [
+            {
+                "type": AUDIO_ATTACHMENT_REF_TYPE,
+                "url": "https://cdn.example.com/voice-message.ogg",
+                "media_type": "audio/ogg",
+            }
+        ]
+
+    def test_audio_alias_content_type_is_normalised(self):
+        att = SimpleNamespace(content_type="audio/x-wav", url="https://cdn.example.com/a.wav")
+        blocks = _message_blocks(build_input_content("Hi", [att]))
+        assert blocks[1]["media_type"] == "audio/wav"
+
+
+class TestAudioInput:
+    def test_every_audio_input_model_is_on_the_chat_menu(self):
+        assert frozenset({"gpt-6.3-astra"}) == AUDIO_INPUT_MODELS
+        assert set(CHAT_MODEL_IDS) >= AUDIO_INPUT_MODELS
+
+    def test_translation_model_accepts_audio_input(self):
+        assert STT_TRANSLATION_MODEL == "gpt-6.3-astra"
+        assert STT_TRANSLATION_MODEL in AUDIO_INPUT_MODELS
+
+    def test_input_audio_block_is_a_base64_data_url(self):
+        assert build_input_audio_block(b"OggS audio", "audio/ogg") == {
+            "type": "input_audio",
+            "audio_url": "data:audio/ogg;base64," + base64.b64encode(b"OggS audio").decode(),
+        }
+
+    @pytest.mark.parametrize(
+        ("content_type", "filename", "expected"),
+        [
+            ("audio/ogg", None, "audio/ogg"),
+            ("audio/ogg; codecs=opus", None, "audio/ogg"),
+            ("audio/mpeg", None, "audio/mpeg"),
+            ("audio/x-wav", None, "audio/wav"),
+            ("audio/x-m4a", None, "audio/mp4"),
+            ("audio/flac", None, "audio/flac"),
+            ("video/webm", None, "audio/webm"),
+            (None, "voice-message.ogg", "audio/ogg"),
+            (None, "clip.MP3", "audio/mpeg"),
+            ("application/octet-stream", "notes.txt", None),
+            (None, None, None),
+        ],
+    )
+    def test_audio_media_type(self, content_type, filename, expected):
+        assert audio_media_type(content_type, filename) == expected
+
+    def test_inline_size_limit_counts_the_prefix_and_base64(self):
+        prefix = len("data:audio/ogg;base64,")
+        largest = (INLINE_AUDIO_DATA_URL_MAX_BYTES - prefix) // 4 * 3
+        assert inline_audio_size_error(largest, "audio/ogg") is None
+        error = inline_audio_size_error(largest + 1, "audio/ogg", "big.ogg")
+        assert error is not None
+        assert "`big.ogg`" in error
+        assert "37.5 MiB" in error
+
+    def test_audio_on_a_model_without_audio_input_is_refused(self):
+        att = SimpleNamespace(content_type="audio/ogg", url="u", size=100, filename="v.ogg")
+        error = audio_attachment_error("gpt-6.2-astra", [att])
+        assert error is not None
+        assert "`gpt-6.2-astra`" in error
+        assert "GPT-6.3 Astra" in error
+        assert audio_attachment_error("gpt-6.3-astra", [att]) is None
+
+    def test_oversize_audio_is_refused_on_the_audio_model(self):
+        att = SimpleNamespace(
+            content_type="audio/wav", url="u", size=40 * 1024 * 1024, filename="long.wav"
+        )
+        error = audio_attachment_error("gpt-6.3-astra", [att])
+        assert error is not None
+        assert "`long.wav`" in error
+
+    def test_non_audio_attachments_pass_on_every_model(self):
+        image = SimpleNamespace(content_type="image/png", url="u", size=10**9, filename="a.png")
+        pdf = SimpleNamespace(content_type="application/pdf", url="u", size=10, filename="a.pdf")
+        assert audio_attachment_error("gpt-5.4-mini", [image, pdf]) is None
+
+    @pytest.mark.asyncio
+    async def test_resolve_swaps_placeholders_for_this_request_only(self):
+        att = SimpleNamespace(content_type="audio/ogg", url="https://cdn.example.com/v.ogg")
+        stored = build_input_content("What is said?", [att])
+        snapshot = copy.deepcopy(stored)
+        fetch = AsyncMock(return_value=b"ogg bytes")
+        with patch("discord_openai.util.fetch_attachment_bytes", fetch):
+            resolved = await resolve_audio_attachments(stored)
+        fetch.assert_awaited_once_with("https://cdn.example.com/v.ogg")
+        assert resolved == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "What is said?"},
+                    build_input_audio_block(b"ogg bytes", "audio/ogg"),
+                ],
+            }
+        ]
+        assert stored == snapshot
+
+    @pytest.mark.asyncio
+    async def test_resolve_leaves_input_without_audio_unchanged(self):
+        att = SimpleNamespace(content_type="image/png", url="https://cdn.example.com/a.png")
+        stored = build_input_content("Look", [att])
+        fetch = AsyncMock()
+        with patch("discord_openai.util.fetch_attachment_bytes", fetch):
+            assert await resolve_audio_attachments(stored) is stored
+            assert await resolve_audio_attachments("plain text") == "plain text"
+        fetch.assert_not_awaited()
 
 
 class TestParseErrorPayload:
@@ -1746,22 +1865,77 @@ class TestExtractResponseErrorInfo:
 
 class TestServiceTierError:
     def test_unset_and_standard_pass(self):
-        assert service_tier_error("gpt-5.6-sol", None) is None
-        assert service_tier_error("gpt-5.5-pro", "standard") is None
+        assert service_tier_error("gpt-5.6-sol", None, offered_models=CHAT_MODEL_IDS) is None
+        assert service_tier_error("gpt-5.5-pro", "standard", offered_models=CHAT_MODEL_IDS) is None
 
     def test_fast_passes_on_priced_models(self):
-        for model in ("gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.4-mini", "gpt-4o-mini", "o3"):
-            assert service_tier_error(model, "fast") is None, model
+        for model in (
+            "gpt-6.3-astra",
+            "gpt-5.6-sol",
+            "gpt-5.6-luna",
+            "gpt-5.4-mini",
+            "gpt-4o-mini",
+        ):
+            assert service_tier_error(model, "fast", offered_models=CHAT_MODEL_IDS) is None, model
 
     def test_fast_is_refused_where_no_fast_rate_is_published(self):
-        error = service_tier_error("gpt-5.5-pro", "fast")
+        error = service_tier_error("gpt-5.5-pro", "fast", offered_models=CHAT_MODEL_IDS)
         assert error is not None
         assert "`gpt-5.5-pro`" in error
+        assert "`gpt-6.3-astra`" in error
         assert "`gpt-5.6-sol`" in error
 
+    def test_refusal_names_only_menu_models(self):
+        """FAST_TIER_PRICING keeps rows for shut-down ids (historical costing); the refusal
+        must offer only models a user can pick, in menu order."""
+        error = service_tier_error("gpt-5.5-pro", "fast", offered_models=CHAT_MODEL_IDS)
+        assert error is not None
+        listed = re.findall(r"`([^`]+)`", error.split("Fast-mode models:", 1)[1])
+        expected = [model for model in CHAT_MODEL_IDS if model in FAST_TIER_PRICING]
+        assert listed == expected
+        for retired in ("gpt-5", "gpt-5-mini", "o3", "gpt-4.1-nano", "o4-mini", "gpt-4o"):
+            assert retired in FAST_TIER_PRICING
+            assert f"`{retired}`" not in error
+
     def test_unknown_tiers_are_refused(self):
-        error = service_tier_error("gpt-5.6-sol", "ultrafast")
+        error = service_tier_error("gpt-5.6-sol", "ultrafast", offered_models=CHAT_MODEL_IDS)
         assert error is not None and "`ultrafast`" in error
+
+
+class TestGpt63AstraDefault:
+    """gpt-6.3-astra, the chat and research default: its row in every per-model table
+    (probed 2026-12-12: efforts low..max, temperature 400, reasoning.mode pro 400,
+    connector_id 400, fast reported as `fast`, ultrafast 400, hosted shell and the
+    research request completed)."""
+
+    MODEL = "gpt-6.3-astra"
+
+    def test_membership_in_every_per_model_table(self):
+        assert CHAT_MODEL_IDS[0] == self.MODEL
+        assert DEEP_RESEARCH_MODELS[0] == self.MODEL
+        assert SUPPORTED_REASONING_EFFORTS[self.MODEL] == {"low", "medium", "high", "xhigh", "max"}
+        assert self.MODEL in NO_SAMPLING_MODELS
+        assert self.MODEL not in REASONING_BY_DEFAULT_MODELS
+        assert self.MODEL not in PRO_MODE_MODELS
+        assert self.MODEL in CONNECTOR_UNSUPPORTED_MODELS
+        assert self.MODEL in FAST_TIER_PRICING
+        assert self.MODEL in LONG_CONTEXT_PRICING
+        assert self.MODEL in CACHE_WRITE_PRICING
+
+    def test_sampling_parameters_are_dropped_at_every_effort(self):
+        for reasoning in (None, {"effort": "low", "summary": "auto"}):
+            payload = ResponseParameters(
+                model=self.MODEL, temperature=0.7, top_p=0.9, reasoning=reasoning
+            ).to_dict()
+            assert "temperature" not in payload
+            assert "top_p" not in payload
+
+    def test_pro_mode_refusal_names_the_models_that_accept_it(self):
+        error = reasoning_mode_error(self.MODEL, "pro")
+        assert error is not None
+        assert f"`{self.MODEL}`" in error
+        for model in PRO_MODE_MODELS:
+            assert f"`{model}`" in error
 
 
 class TestGpt6AstraRequestShape:
@@ -1810,7 +1984,7 @@ class TestSamplingParametersWithoutEffort:
         "gpt-5.6-luna",
         "gpt-5.5",
     }
-    PRO_TIERS: ClassVar[set[str]] = {"gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.2-pro", "gpt-5-pro"}
+    PRO_TIERS: ClassVar[set[str]] = {"gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.2-pro"}
     ACCEPTS_WITHOUT_EFFORT: ClassVar[set[str]] = {
         "gpt-5.4",
         "gpt-5.4-mini",

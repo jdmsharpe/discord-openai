@@ -101,10 +101,12 @@ class TestOpenAIMcpConfig:
 
 
 class TestMcpConnectorError:
-    """Every GPT-6, GPT-6.1 and GPT-6.2 model refuses an `mcp` tool carrying `connector_id`."""
+    """Every GPT-6, GPT-6.1, GPT-6.2 and GPT-6.3 model refuses an `mcp` tool carrying
+    `connector_id`."""
 
     def test_unsupported_model_set_is_pinned(self):
         assert set(CONNECTOR_UNSUPPORTED_MODELS) == {
+            "gpt-6.3-astra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6-astra",

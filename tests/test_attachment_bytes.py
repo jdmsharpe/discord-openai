@@ -1,6 +1,7 @@
 """Attachments and generated speech stay in memory, so concurrent requests cannot share a file."""
 
 import asyncio
+import base64
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,12 @@ import pytest
 
 from discord_openai.cogs.openai.image import run_image_command
 from discord_openai.cogs.openai.speech import run_stt_command, run_tts_command
-from discord_openai.util import fetch_attachment_bytes
+from discord_openai.cogs.openai.state import track_and_append_cost
+from discord_openai.util import (
+    STT_TRANSLATION_MODEL,
+    build_safety_identifier,
+    fetch_attachment_bytes,
+)
 
 
 @pytest.fixture
@@ -199,10 +205,114 @@ class TestSpeechToText:
         embed = ctx.send_followup.await_args.kwargs["embed"]
         assert "Failed to download the attachment (status 404)." in embed.description
 
+
+def _translation_response(
+    text="Good afternoon.", status="completed", input_tokens=104, output_tokens=17
+):
+    return SimpleNamespace(
+        id="resp_translation",
+        status=status,
+        output_text=text,
+        output=[],
+        service_tier="default",
+        usage=SimpleNamespace(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            input_tokens_details=SimpleNamespace(cached_tokens=0, cache_write_tokens=0),
+            output_tokens_details=SimpleNamespace(reasoning_tokens=0),
+        ),
+    )
+
+
+def _translation_cog(responses_create, translations_create=None):
+    cog = SimpleNamespace(
+        logger=MagicMock(),
+        openai_client=SimpleNamespace(
+            responses=SimpleNamespace(create=responses_create),
+            audio=SimpleNamespace(
+                translations=SimpleNamespace(create=translations_create or AsyncMock())
+            ),
+        ),
+        daily_costs={},
+        _track_daily_cost_direct=MagicMock(return_value=0.0),
+    )
+    cog._track_and_append_cost = lambda *args, **kwargs: track_and_append_cost(cog, *args, **kwargs)
+    return cog
+
+
+def _sent_embeds(ctx):
+    kwargs = ctx.send_followup.await_args.kwargs
+    return kwargs.get("embeds") or [kwargs["embed"]]
+
+
+class TestSpeechTranslation:
+    """Translation is one Responses request on STT_TRANSLATION_MODEL with inline audio."""
+
     @pytest.mark.asyncio
-    async def test_translation_sends_the_attachment_bytes(self, disk):
-        create = AsyncMock(return_value=SimpleNamespace(text="hello"))
-        cog = _speech_cog(translations=SimpleNamespace(create=create))
+    async def test_translation_sends_the_attachment_inline_to_responses(self, disk, monkeypatch):
+        monkeypatch.setattr("discord_openai.util.SAFETY_IDENTIFIER_KEY", b"test-key")
+        create = AsyncMock(return_value=_translation_response())
+        translations_create = AsyncMock()
+        cog = _translation_cog(create, translations_create)
+        ctx = _ctx()
+
+        with _patch_session({"https://cdn.example/a": b"ogg bytes"}):
+            await run_stt_command(
+                cog,
+                ctx,
+                _voice_attachment("https://cdn.example/a"),
+                model="whisper-1",
+                action="translation",
+            )
+
+        translations_create.assert_not_awaited()
+        kwargs = create.await_args.kwargs
+        assert kwargs["model"] == STT_TRANSLATION_MODEL == "gpt-6.3-astra"
+        assert kwargs["input"] == [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "audio_url": "data:audio/ogg;base64,"
+                        + base64.b64encode(b"ogg bytes").decode(),
+                    }
+                ],
+            }
+        ]
+        assert "English" in kwargs["instructions"]
+        assert kwargs["reasoning"] == {"effort": "low"}
+        assert kwargs["store"] is False
+        assert kwargs["safety_identifier"] == build_safety_identifier(1234)
+        assert "temperature" not in kwargs
+        assert "top_p" not in kwargs
+        embed = _sent_embeds(ctx)[0]
+        assert "**Model:** gpt-6.3-astra" in embed.description
+        assert "Good afternoon." in embed.description
+        assert _sent_file(ctx).fp.read() == b"ogg bytes"
+        assert _files_on(disk) == []
+
+    @pytest.mark.asyncio
+    async def test_translation_sends_no_identifier_without_a_key(self, disk, monkeypatch):
+        monkeypatch.setattr("discord_openai.util.SAFETY_IDENTIFIER_KEY", None)
+        create = AsyncMock(return_value=_translation_response())
+        cog = _translation_cog(create)
+
+        with _patch_session({"https://cdn.example/a": b"ogg bytes"}):
+            await run_stt_command(
+                cog,
+                _ctx(),
+                _voice_attachment("https://cdn.example/a"),
+                model="gpt-transcribe",
+                action="translation",
+            )
+
+        assert "safety_identifier" not in create.await_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_translation_cost_comes_from_usage(self, disk):
+        create = AsyncMock(return_value=_translation_response(input_tokens=104, output_tokens=17))
+        cog = _translation_cog(create)
         ctx = _ctx()
 
         with _patch_session({"https://cdn.example/a": b"ogg bytes"}):
@@ -214,8 +324,168 @@ class TestSpeechToText:
                 action="translation",
             )
 
-        assert create.await_args.kwargs["file"] == ("voice-message.ogg", b"ogg bytes")
-        assert _files_on(disk) == []
+        # gpt-6.3-astra: $8 / 1M input (audio included), $40 / 1M output.
+        expected = 104 * 8 / 1_000_000 + 17 * 40 / 1_000_000
+        assert expected == pytest.approx(0.001512)
+        assert next(iter(cog.daily_costs.values()))[0] == pytest.approx(expected)
+        cog._track_daily_cost_direct.assert_not_called()
+        cost_line = _sent_embeds(ctx)[-1].description
+        assert cost_line.startswith("$0.0015")
+        assert "104 in / 17 out" in cost_line
+        log_line = cog.logger.info.call_args.args[0]
+        assert "command=stt" in log_line
+        assert "model=gpt-6.3-astra" in log_line
+
+    @pytest.mark.asyncio
+    async def test_oversize_attachment_is_refused_before_download(self, disk):
+        create = AsyncMock()
+        cog = _translation_cog(create)
+        ctx = _ctx()
+        attachment = SimpleNamespace(
+            url="https://cdn.example/a", filename="long.wav", size=40 * 1024 * 1024
+        )
+        fetch = AsyncMock()
+
+        with patch("discord_openai.cogs.openai.speech.fetch_attachment_bytes", fetch):
+            await run_stt_command(
+                cog, ctx, attachment, model="gpt-transcribe", action="translation"
+            )
+
+        fetch.assert_not_awaited()
+        create.assert_not_awaited()
+        embed = ctx.send_followup.await_args.kwargs["embed"]
+        assert embed.title == "Error"
+        assert "`long.wav`" in embed.description
+
+    @pytest.mark.parametrize(
+        ("content_type", "filename"),
+        [(None, "notes.txt"), ("application/pdf", "report.pdf"), ("image/png", "voice")],
+    )
+    @pytest.mark.asyncio
+    async def test_non_audio_attachment_is_refused_before_download(
+        self, disk, content_type, filename
+    ):
+        create = AsyncMock()
+        cog = _translation_cog(create)
+        ctx = _ctx()
+        attachment = SimpleNamespace(
+            url="https://cdn.example/a", filename=filename, size=1024, content_type=content_type
+        )
+        fetch = AsyncMock()
+
+        with patch("discord_openai.cogs.openai.speech.fetch_attachment_bytes", fetch):
+            await run_stt_command(
+                cog, ctx, attachment, model="gpt-transcribe", action="translation"
+            )
+
+        fetch.assert_not_awaited()
+        create.assert_not_awaited()
+        embed = ctx.send_followup.await_args.kwargs["embed"]
+        assert embed.title == "Error"
+        assert (
+            embed.description
+            == "Translation needs an audio or video file: MP3, MP4, MPEG, M4A, WAV, WebM or Ogg."
+        )
+        assert cog.daily_costs == {}
+
+    @pytest.mark.parametrize(
+        ("content_type", "filename", "media_type"),
+        [
+            # The content type alone decides: the file name has no extension.
+            ("video/mp4", "clip", "audio/mp4"),
+            ("video/webm", "clip", "audio/webm"),
+            ("video/mpeg", "clip", "audio/mpeg"),
+            # The extension alone decides: Discord sent no content type.
+            (None, "clip.mp4", "audio/mp4"),
+            (None, "clip.webm", "audio/webm"),
+            (None, "clip.mpeg", "audio/mpeg"),
+            (None, "clip.mpg", "audio/mpeg"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_video_container_is_sent_as_its_audio_type(
+        self, disk, content_type, filename, media_type
+    ):
+        create = AsyncMock(return_value=_translation_response())
+        cog = _translation_cog(create)
+        attachment = SimpleNamespace(
+            url="https://cdn.example/a", filename=filename, size=5, content_type=content_type
+        )
+
+        with _patch_session({"https://cdn.example/a": b"bytes"}):
+            await run_stt_command(
+                cog, _ctx(), attachment, model="gpt-transcribe", action="translation"
+            )
+
+        block = create.await_args.kwargs["input"][0]["content"][0]
+        assert block["audio_url"].startswith(f"data:{media_type};base64,")
+
+    @pytest.mark.parametrize(("status", "noted"), [("incomplete", True), ("completed", False)])
+    @pytest.mark.asyncio
+    async def test_incomplete_response_with_text_is_marked(self, disk, status, noted):
+        create = AsyncMock(return_value=_translation_response(text="Good", status=status))
+        cog = _translation_cog(create)
+        ctx = _ctx()
+
+        with _patch_session({"https://cdn.example/a": b"ogg bytes"}):
+            await run_stt_command(
+                cog,
+                ctx,
+                _voice_attachment("https://cdn.example/a"),
+                model="gpt-transcribe",
+                action="translation",
+            )
+
+        description = _sent_embeds(ctx)[0].description
+        assert "**Output:**\nGood\n" in description
+        assert ("the translation is incomplete" in description) is noted
+        assert _sent_file(ctx) is not None
+
+    @pytest.mark.parametrize(
+        ("text", "status"), [("", "incomplete"), (None, "completed"), ("  ", "completed")]
+    )
+    @pytest.mark.asyncio
+    async def test_no_text_replies_with_an_error(self, disk, text, status):
+        create = AsyncMock(return_value=_translation_response(text=text, status=status))
+        cog = _translation_cog(create)
+        ctx = _ctx()
+
+        with _patch_session({"https://cdn.example/a": b"ogg bytes"}):
+            await run_stt_command(
+                cog,
+                ctx,
+                _voice_attachment("https://cdn.example/a"),
+                model="gpt-transcribe",
+                action="translation",
+            )
+
+        embeds = _sent_embeds(ctx)
+        assert embeds[0].title == "Error"
+        assert "No translation was returned" in embeds[0].description
+        assert f"status: {status}" in embeds[0].description
+        assert not any("**Output:**" in (embed.description or "") for embed in embeds)
+        assert ctx.send_followup.await_args.kwargs.get("file") is None
+        # The tokens were still consumed, so the cost is tracked.
+        assert len(cog.daily_costs) == 1
+
+    @pytest.mark.asyncio
+    async def test_failed_download_replies_with_an_error(self, disk):
+        create = AsyncMock()
+        cog = _translation_cog(create)
+        ctx = _ctx()
+
+        with _patch_session({}, status=404):
+            await run_stt_command(
+                cog,
+                ctx,
+                _voice_attachment("https://cdn.example/missing"),
+                model="gpt-transcribe",
+                action="translation",
+            )
+
+        create.assert_not_awaited()
+        embed = ctx.send_followup.await_args.kwargs["embed"]
+        assert "Failed to download the attachment (status 404)." in embed.description
 
 
 class TestTextToSpeech:

@@ -49,6 +49,34 @@ class TestPricingLoader:
             "cache_write_per_million": 25.00,
         }
 
+    def test_gpt_6_3_astra_rates_are_pinned(self):
+        """gpt-6.3-astra: $8 / $0.40 cached (5% of input) / $10 cache write / $40; long context
+        $16 / $0.80 / $20 / $60; fast $16 / $0.80 / $20 / $80; fast long context $32 / $1.60 /
+        $40 / $120 (the gpt-6.2-astra rates)."""
+        pricing = _reload_pricing()
+        assert pricing.MODEL_PRICING["gpt-6.3-astra"] == (8.00, 40.00)
+        assert pricing.CACHED_INPUT_PRICING["gpt-6.3-astra"] == 0.40
+        assert pricing.CACHE_WRITE_PRICING["gpt-6.3-astra"] == 10.00
+        assert pricing.LONG_CONTEXT_PRICING["gpt-6.3-astra"] == {
+            "threshold_tokens": 272001,
+            "input_per_million": 16.00,
+            "output_per_million": 60.00,
+            "cached_input_per_million": 0.80,
+            "cache_write_per_million": 20.00,
+        }
+        fast = pricing.FAST_TIER_PRICING["gpt-6.3-astra"]
+        assert fast["input_per_million"] == 16.00
+        assert fast["output_per_million"] == 80.00
+        assert fast["cached_input_per_million"] == 0.80
+        assert fast["cache_write_per_million"] == 20.00
+        assert fast["long_context"] == {
+            "threshold_tokens": 272001,
+            "input_per_million": 32.00,
+            "output_per_million": 120.00,
+            "cached_input_per_million": 1.60,
+            "cache_write_per_million": 40.00,
+        }
+
     def test_gpt_6_2_astra_rates_are_pinned(self):
         """gpt-6.2-astra: $8 / $0.40 cached (5% of input, not 10%) / $10 cache write / $40;
         long context $16 / $0.80 / $20 / $60."""
@@ -109,6 +137,7 @@ class TestPricingLoader:
         """Cache writes (1.25x input) are declared on the GPT-6 and GPT-5.6 rows only."""
         pricing = _reload_pricing()
         assert pricing.CACHE_WRITE_PRICING == {
+            "gpt-6.3-astra": 10.00,
             "gpt-6.2-astra": 10.00,
             "gpt-6.2-sol": 2.50,
             "gpt-6-astra": 12.50,
@@ -131,6 +160,7 @@ class TestPricingLoader:
         """
         pricing = _reload_pricing()
         assert set(pricing.LONG_CONTEXT_PRICING) == {
+            "gpt-6.3-astra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6-astra",
@@ -334,6 +364,7 @@ class TestFastTiers:
         pricing = _reload_pricing()
         expected = {
             # model: (input, output, cached input, cache write)
+            "gpt-6.3-astra": (16.00, 80.00, 0.80, 20.00),
             "gpt-6.2-astra": (16.00, 80.00, 0.80, 20.00),
             "gpt-6.2-sol": (4.00, 20.00, 0.20, 5.00),
             "gpt-6-astra": (20.00, 100.00, 2.00, 25.00),
@@ -372,6 +403,7 @@ class TestFastTiers:
         pricing = _reload_pricing()
         expected = {
             # model: (input, output, cached input, cache write)
+            "gpt-6.3-astra": (32.00, 120.00, 1.60, 40.00),
             "gpt-6.2-astra": (32.00, 120.00, 1.60, 40.00),
             "gpt-6.2-sol": (8.00, 30.00, 0.40, 10.00),
             "gpt-6-astra": (40.00, 150.00, 4.00, 50.00),

@@ -226,7 +226,7 @@ class TestResolveSelectedTools:
         with patch.dict(
             "discord_openai.config.mcp.OPENAI_MCP_PRESETS", {"dropbox": connector}, clear=True
         ):
-            for model in ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra"):
+            for model in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra"):
                 tools, error = resolve_selected_tools(["web_search"], model, ["dropbox"])
                 assert tools == []
                 assert error is not None

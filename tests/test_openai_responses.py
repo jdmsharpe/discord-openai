@@ -7,16 +7,15 @@ from discord_openai.cogs.openai.responses import build_reasoning_config, extract
 
 class TestBuildReasoningConfig:
     @pytest.mark.parametrize(
-        "model,effort,mode,expected",
+        "effort,mode,expected",
         [
-            ("gpt-5.6-sol", None, "pro", {"summary": "auto", "mode": "pro"}),
-            ("gpt-5.6-sol", "max", "pro", {"effort": "max", "summary": "auto", "mode": "pro"}),
-            ("gpt-5.6-sol", "none", "pro", {"effort": "none", "summary": "auto", "mode": "pro"}),
-            ("gpt-5.6-sol", "medium", None, {"effort": "medium", "summary": "auto"}),
-            ("gpt-5.6-sol", "medium", "standard", {"effort": "medium", "summary": "auto"}),
-            ("gpt-5.6-sol", None, None, None),
-            ("gpt-5.6-sol", None, "standard", None),
-            ("o3", None, None, {"effort": "medium", "summary": "auto"}),
+            (None, "pro", {"summary": "auto", "mode": "pro"}),
+            ("max", "pro", {"effort": "max", "summary": "auto", "mode": "pro"}),
+            ("none", "pro", {"effort": "none", "summary": "auto", "mode": "pro"}),
+            ("medium", None, {"effort": "medium", "summary": "auto"}),
+            ("medium", "standard", {"effort": "medium", "summary": "auto"}),
+            (None, None, None),
+            (None, "standard", None),
         ],
         ids=[
             "pro-no-effort",
@@ -26,16 +25,15 @@ class TestBuildReasoningConfig:
             "effort-standard-omits-mode",
             "nothing",
             "standard-alone-is-nothing",
-            "o-series-default",
         ],
     )
-    def test_table(self, model, effort, mode, expected):
-        assert build_reasoning_config(model, effort, mode) == expected
+    def test_table(self, effort, mode, expected):
+        assert build_reasoning_config(effort, mode) == expected
 
     def test_standard_mode_is_never_emitted(self):
         """`mode: standard` must never reach the API; older models 400 on the key."""
         for effort in (None, "none", "medium"):
-            config = build_reasoning_config("gpt-5.5", effort, "standard") or {}
+            config = build_reasoning_config(effort, "standard") or {}
             assert "mode" not in config
 
 
